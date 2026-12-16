@@ -320,11 +320,20 @@ class Api {
       _send('DELETE', 'playlists/$id/members/$userId', const {});
   static Future<void> delete(String id) =>
       _send('DELETE', 'playlists/$id', const {});
-  static Future<void> add(List<Listing> listings, String to) => _send(
-    'POST',
-    'playlists/$to/items',
-    {'listings': listings.map((l) => l.toJson()).toList()},
-  );
+  /// The new row's id.
+  static Future<String> add(List<Listing> listings, String to) async =>
+      (await _send('POST', 'playlists/$to/items', {
+            'listings': listings.map((l) => l.toJson()).toList(),
+          }))['item_id']
+          as String;
+
+  /// Which of the playlists you can add to have this song, and in which rows. A server from before 17 Dec refuses it.
+  static Future<Map<String, List<String>>> containing(List<Listing> listings) async {
+    final rows = await _send('POST', 'playlists/containing', {
+      'listings': listings.map((l) => l.toJson()).toList(),
+    }) as List;
+    return {for (final r in rows) r['playlist_id'] as String: [for (final id in r['item_ids'] as List) id as String]};
+  }
   static Future<void> remove(String itemId, String from) =>
       _send('DELETE', 'playlists/$from/items/$itemId', const {});
 

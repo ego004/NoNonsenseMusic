@@ -66,6 +66,7 @@ Future<void> main() async {
   await player.restorePlace(); // the queue, song and second you left, paused
   final library = Library()
     ..playlistChanged = player.playlistChanged
+    ..playingSource = (() => player.queue.source)
     ..problem = player.say;
   await library.restoreSaved(); // on screen before the server is asked
   await Presence.shared.load(); // The Discord status is off by default; it follows the player from here.

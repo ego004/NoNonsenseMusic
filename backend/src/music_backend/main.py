@@ -17,7 +17,7 @@ from music_backend.services.matching import (rank_songs, merge_youtube, rank_alb
                                              coverage, artists_match, library_first)
 from music_backend.models import (SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, Listing, SearchResponse,
                                   SearchSourceInfo, SongRef, SourceName, PlaylistRequest, PlaylistMetadata,
-                                  PlaylistsResponse, PlaylistItemRef, PlaylistItems, MoveRequest, PrefetchRequest,
+                                  PlaylistsResponse, PlaylistItemRef, PlaylistRows, PlaylistItems, MoveRequest, PrefetchRequest,
                                   PrefetchListing, RadioRequest, RadioResponse,
                                   LyricsRequest, LyricsResponse, Session, SignInRequest, SignUpRequest, User,
                                   PlaylistUpdate, ShareRequest, DeviceNameRequest, Member, GeniusRequest,
@@ -641,6 +641,13 @@ async def add_to_playlist(playlist_id: UUID, body: ListingsRequest, request: Req
     readings.confirm_later(request.app.state.pool, listings)
     releases.learn_later(request.app.state.pool, song_id)   # its canonical release's cover
     return PlaylistItemRef(item_id = item_id, song_id = song_id)
+
+@app.post("/playlists/containing")
+async def playlists_containing(body: ListingsRequest, request: Request, user: Signed) -> list[PlaylistRows]:
+    """Which of the playlists you can add to have this song. The app sends the song's listings."""
+    async with request.app.state.pool.connection() as conn:
+        return await library.playlists_containing(conn, user.id, body.listings)
+
 
 @app.get("/playlists/{playlist_id}")
 async def get_playlist_items(playlist_id: UUID, request: Request, user: Signed) -> PlaylistItems:

@@ -16,7 +16,7 @@ from music_backend.services import notifications
 from music_backend.services.served import ServedListings
 from music_backend.services.matching import Vocabulary, core_title, normalise, release_cores, pick_best, pick_cover, same_recording, words_of
 from music_backend.models import (EventType, LibrarySong, Listing, Member, Notification,
-                                  PlaylistMetadata, PlaylistItem, Song)
+                                  PlaylistMetadata, PlaylistRows, PlaylistItem, Song)
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +614,22 @@ async def add_to_playlist(conn: AsyncConnection, user_id: UUID, playlist_id : UU
     return (await (await conn.execute(
         "INSERT INTO playlist_items (playlist_id, song_id, position, added_by) VALUES (%s, %s, %s, %s) RETURNING id",
         [playlist_id, song_id, generate_key_between(last, None), user_id])).fetchone())["id"]
+
+async def playlists_containing(conn: AsyncConnection, user_id: UUID, listings: list[Listing]) -> list[PlaylistRows]:
+    """Of the playlists the user may add to (their own, or shared with them to edit): which have the song these
+    listings are copies of, and in which rows. One query, so the picker need not load every playlist to say so."""
+    rows = await (await conn.execute(
+        """SELECT i.playlist_id, array_agg(i.id ORDER BY i.position, i.id) AS item_ids
+             FROM playlist_items i
+             JOIN playlists pl ON pl.id = i.playlist_id
+             LEFT JOIN playlist_members m ON m.playlist_id = pl.id AND m.user_id = %(user)s
+            WHERE (pl.user_id = %(user)s OR m.role = 'editor')
+              AND i.song_id IN (SELECT l.song_id FROM listings l
+                                  JOIN unnest(%(sources)s::text[], %(ids)s::text[]) AS k(source, source_id)
+                                    ON (l.source, l.source_id) = (k.source, k.source_id))
+            GROUP BY i.playlist_id""",
+        {"user": user_id, "sources": [l.source for l in listings], "ids": [l.id for l in listings]})).fetchall()
+    return [PlaylistRows(**row) for row in rows]
 
 async def remove_from_playlist(conn: AsyncConnection, user_id: UUID, playlist_id : UUID, item_id : UUID) -> bool:
     """Remove one item; editors and the owner. False when the playlist has no such item (an item of another playlist

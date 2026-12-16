@@ -388,3 +388,37 @@ def test_a_move_between_two_tied_playlists_works(client):
     assert names() == ["Gym", "Chill", "Focus"]                      # a tie keeps its order: then by id
     assert client.post(f"/playlists/{focus}/move", json={"top_neighbour_id": gym, "bottom_neighbour_id": chill}).status_code == 204
     assert names() == ["Gym", "Focus", "Chill"]
+
+
+# ── which of your playlists have this song: what the Add to Playlist picker asks ──────────────────────────────────────
+
+def containing(client, body):
+    r = client.post("/playlists/containing", json=body)
+    assert r.status_code == 200, r.text
+    return {row["playlist_id"]: row["item_ids"] for row in r.json()}
+
+
+def test_containing_names_your_playlists_that_have_the_song_and_their_rows(client):
+    gym, chill = create(client, "Gym").json()["id"], create(client, "Chill").json()["id"]
+    song = listings("In Two Rows")
+    rows = [client.post(f"/playlists/{gym}/items", json=song).json()["item_id"] for _ in range(2)]
+    client.post(f"/playlists/{chill}/items", json=listings("Something Else"))
+    assert containing(client, song) == {gym: rows}
+    assert containing(client, listings("Never Stored")) == {}
+
+
+def test_containing_lists_only_playlists_you_can_add_to(client):
+    owner = client.headers["Authorization"]
+    mine, shared_to_edit, shared_to_view = (create(client, n).json()["id"] for n in ("Mine", "Edit", "View"))
+    song = listings("Shared Song")
+    for playlist in (mine, shared_to_edit, shared_to_view):
+        client.post(f"/playlists/{playlist}/items", json=song)
+    friend = sign_up(client)["user"]["username"]
+    theirs = client.headers["Authorization"]
+    assert containing(client, song) == {}                        # nothing of another's before it is shared
+    client.headers["Authorization"] = owner
+    for playlist, role in ((shared_to_edit, "editor"), (shared_to_view, "viewer")):
+        r = client.put(f"/playlists/{playlist}/members", json={"username": friend, "role": role})
+        assert r.status_code == 204, r.text
+    client.headers["Authorization"] = theirs
+    assert set(containing(client, song)) == {shared_to_edit}

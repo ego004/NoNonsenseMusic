@@ -275,6 +275,11 @@ enum API {
     }
 
     @discardableResult
+    /// Which of the playlists you can add to have this song. A server from before 17 Dec refuses the question.
+    static func containing(_ listings: [Listing]) async throws -> [PlaylistRows] {
+        try await send("POST", path: "playlists/containing", body: LibraryBody(listings: listings))
+    }
+
     static func add(_ listings: [Listing], to playlist: UUID) async throws -> PlaylistItemRef {
         try await send("POST", path: "playlists/\(playlist.path)/items", body: LibraryBody(listings: listings))
     }

@@ -85,6 +85,33 @@ extension SelfTest {
             await library.refresh()
             check("it is in Liked Songs", library.liked.contains { $0.id == stored.key })
 
+            // ── Add to Playlist, on a playlist not opened yet: the server is asked which have the song, and the row, the
+            // count and the tick are there without loading it (17 Dec: the tick stopped the app, "Fatal access conflict") ──
+            let listName = "Picker \(Int.random(in: 1000...9999))"
+            check("a playlist is made", await library.createPlaylist(named: listName) == nil)
+            if let list = library.playlists.first(where: { $0.name == listName }),
+               let song = library.liked.first(where: { $0.id == stored.key }) {
+                await library.loadMembership(of: song)
+                check("…the server says the song is not in it", library.itemIDs(of: song, in: list) == [],
+                      "\(String(describing: library.itemIDs(of: song, in: list)))")
+                await library.add(song, to: list)
+                check("…added: one row, ticked and counted", library.itemIDs(of: song, in: list)?.count == 1
+                      && library.playlists.first { $0.id == list.id }?.songCount == 1 && library.details[list.id] == nil,
+                      "\(library.itemIDs(of: song, in: list)?.count ?? -1) rows")
+                await library.add(song, to: list)
+                check("…a second add says it is there already",
+                      library.message == "“Zanzibar Lanterns” is already in “\(listName)”", library.message ?? "nil")
+                // a queue restored from last time can be playing a list not opened since: the new song has to reach it
+                let playing = library.playingSource
+                library.playingSource = { "playlist:\(list.id.uuidString)" }
+                await library.add(song, to: list, allowDuplicate: true)
+                check("…added again while that list is playing: it is loaded, for the queue",
+                      library.details[list.id]?.items.count == 2, "\(library.details[list.id]?.items.count ?? -1) rows")
+                library.playingSource = playing
+            } else {
+                check("the new playlist and the liked song are held", false)
+            }
+
             NotificationCenter.default.post(name: .selfTestOpen, object: Destination.section(.search))
             try? await Task.sleep(for: .seconds(1))
             NotificationCenter.default.post(name: .selfTestSearch, object: "zanzbar lanterns")

@@ -265,6 +265,11 @@ class PlaylistItemRef(BaseModel):
     item_id : UUID
     song_id : UUID
 
+class PlaylistRows(BaseModel):
+    # one playlist that has a song, and the rows that hold it: what Add to Playlist ticks and removes
+    playlist_id : UUID
+    item_ids : list[UUID]
+
 class PrefetchListing(BaseModel):
     source: SourceName
     source_id : str = Field(max_length = 100)

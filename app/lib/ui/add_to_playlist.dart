@@ -45,7 +45,7 @@ class _AddToPlaylistSheetState extends State<AddToPlaylistSheet> {
     super.didChangeDependencies();
     if (!_asked) {
       _asked = true;
-      Scope.of(context).library.loadMembership();
+      Scope.of(context).library.loadMembership(widget.track);
     }
   }
 

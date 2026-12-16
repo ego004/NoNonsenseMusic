@@ -123,7 +123,9 @@ final class LibraryStore {
         let rebuild = Track.prefersExplicit != builtExplicit          // the other version plays now: every track again
         builtExplicit = Track.prefersExplicit
         var changed = false
-        if let l = newLiked ?? lastLiked, rebuild || l != lastLiked {
+        // a like or unlike still on its way is not in the server's list yet: it stays as the screen has it
+        if let l = newLiked.map({ Self.liked(server: $0, pending: Array(pendingLikes.values)) }) ?? lastLiked,
+           rebuild || l != lastLiked {
             liked = l.map(Track.init)
             lastLiked = l
             changed = true
@@ -144,7 +146,36 @@ final class LibraryStore {
         guard changed else { return }
         save()
         songIDs = [:]
-        for song in (lastLiked ?? []) + (lastRecent ?? []) { for listing in song.listings { songIDs[listing.key] = song.id } }
+        for song in (lastLiked ?? []) + (lastRecent ?? []) where song.id != Self.unnamed {
+            for listing in song.listings { songIDs[listing.key] = song.id }
+        }
+    }
+
+    /// A song's id before the server has named it.
+    private static let unnamed = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    /// A song as the server will store it, for a row shown before it has.
+    private func stored(_ track: Track) -> LibrarySong {
+        LibrarySong(id: track.listings.lazy.compactMap({ self.songIDs[$0.key] }).first ?? Self.unnamed, title: track.title,
+                    artists: track.artists, duration: track.duration, best: track.best, listings: track.listings,
+                    image: track.image?.absoluteString, liked: isLiked(track), at: nil)
+    }
+
+    private nonisolated static func holds(_ song: LibrarySong, _ keys: Set<String>) -> Bool {
+        song.listings.contains { keys.contains($0.key) }
+    }
+
+    private func dropFromLiked(_ keys: Set<String>) {
+        lastLiked?.removeAll { Self.holds($0, keys) }
+        liked.removeAll { $0.listings.contains { keys.contains($0.key) } }
+    }
+
+    /// Only into a list that has been loaded: one song is not your Liked Songs.
+    private func putInLiked(_ song: LibrarySong, at index: Int) {
+        guard let list = lastLiked, !list.contains(where: { Self.holds($0, Set(song.listings.map(\.key))) }) else { return }
+        let i = min(index, list.count)
+        lastLiked?.insert(song, at: i)
+        liked.insert(Track(song), at: min(i, liked.count))
     }
 
     @ObservationIgnored private var messageTimer: Task<Void, Never>?
@@ -169,10 +200,17 @@ final class LibraryStore {
 
     func toggleLike(_ track: Track) async {
         let wasLiked = isLiked(track)
-        // optimistic: the heart fills instantly, the server catches up
-        if wasLiked { track.listings.forEach { likedKeys.remove($0.key) } }
-        else { track.listings.forEach { likedKeys.insert($0.key) } }
-        pendingLikes[track.id] = PendingLike(keys: Set(track.listings.map(\.key)), liked: !wasLiked)
+        // the heart and Liked Songs change now; the server catches up (17 Dec: the list waited for the like and then for
+        // every liked song to be downloaded again)
+        let keys = Set(track.listings.map(\.key))
+        let index = lastLiked?.firstIndex { Self.holds($0, keys) }
+        let taken = index.flatMap { lastLiked?[$0] }
+        let song = wasLiked ? nil : stored(track)
+        if wasLiked { likedKeys.subtract(keys); dropFromLiked(keys) }
+        else { likedKeys.formUnion(keys); if let song { putInLiked(song, at: 0) } }
+        pendingLikes[track.id] = PendingLike(keys: keys, liked: !wasLiked, song: song)
+        likePresses[track.id, default: 0] += 1
+        let press = likePresses[track.id]
         // one song's likes and unlikes take turns: an unlike sent while the like was still on its way had no song id
         // yet, so it never reached the server and the next refresh filled the heart again (audit, 7 Oct)
         let previous = likeTurns[track.id]
@@ -184,26 +222,48 @@ final class LibraryStore {
                 } else if !wasLiked {
                     let id = try await API.like(track.listings)
                     track.listings.forEach { self.songIDs[$0.key] = id }      // an unlike right after has its id
+                    if let i = self.lastLiked?.firstIndex(where: { $0.id == Self.unnamed && Self.holds($0, keys) }),
+                       let row = self.lastLiked?[i] {
+                        self.lastLiked?[i] = row.with(id: id)
+                    }
                 }
             } catch {
+                // the server never got it: back to what it was, unless a newer press has decided since
+                if self.likePresses[track.id] == press {
+                    self.pendingLikes[track.id] = nil
+                    if wasLiked {
+                        self.likedKeys.formUnion(keys)
+                        if let taken, let index { self.putInLiked(taken, at: index) }
+                    } else {
+                        self.likedKeys.subtract(keys)
+                        self.dropFromLiked(keys)
+                    }
+                }
                 self.show(wasLiked ? "Couldn't unlike “\(track.title)”: \(error.localizedDescription)"
                                    : "Couldn't like “\(track.title)”: \(error.localizedDescription)")
             }
         }
         likeTurns[track.id] = turn
         await turn.value
-        // only the last turn refreshes: an earlier one's refresh would undo the heart of a newer press for a moment
         guard likeTurns[track.id] == turn else { return }
         likeTurns[track.id] = nil
         pendingLikes[track.id] = nil
-        // one reload, after the last like has answered: each like reloading the list on its own while the others were still
-        // on their way (a 400-song list, once per heart) was the lag, and each reload could empty a heart not yet sent
-        guard pendingLikes.isEmpty else { return }
-        await refreshLiked()
+        save()                                     // the list on screen is already right: nothing is downloaded again
     }
+    @ObservationIgnored private var likePresses: [String: Int] = [:]
     @ObservationIgnored private var likeTurns: [String: Task<Void, Never>] = [:]
     /// Hearts pressed and not yet answered, by song: what they should show whatever a reload says meanwhile.
     @ObservationIgnored private var pendingLikes: [String: PendingLike] = [:]
+
+    /// The server's Liked Songs, with the likes (and unlikes) still on their way applied over it.
+    nonisolated static func liked(server: [LibrarySong], pending: [PendingLike]) -> [LibrarySong] {
+        var list = server
+        for like in pending {
+            if !like.liked { list.removeAll { holds($0, like.keys) } }
+            else if let song = like.song, !list.contains(where: { holds($0, like.keys) }) { list.insert(song, at: 0) }
+        }
+        return list
+    }
 
     /// The server's liked list, with the likes (and unlikes) still on their way applied over it.
     nonisolated static func hearts(server: Set<String>, pending: [PendingLike]) -> Set<String> {
@@ -226,6 +286,9 @@ final class LibraryStore {
     var deleteRequest: PlaylistSummary?
     /// The Player sets this: a changed playlist reaches the playing queue when the queue came from it.
     @ObservationIgnored var playlistChanged: ((PlaylistDetail) -> Void)?
+    /// Which list the queue came from ("playlist:<id>"), so a song added to the playlist that is playing reaches the queue
+    /// even when this app has not opened it (a queue restored from last time).
+    @ObservationIgnored var playingSource: (() -> String?)?
 
     struct NewPlaylistRequest: Identifiable {
         let id = UUID()
@@ -244,7 +307,7 @@ final class LibraryStore {
         lastLiked = nil; lastRecent = nil
         forgetSaved()                                              // the next account does not see this one's
         playlists = []; details = [:]; localEdits = [:]
-        likeTurns = [:]
+        likeTurns = [:]; likePresses = [:]; pendingLikes = [:]; membership = nil
         newPlaylistRequest = nil; renameRequest = nil; deleteRequest = nil; shareRequest = nil; leaveRequest = nil
         messageTimer?.cancel(); message = nil
     }
@@ -283,7 +346,7 @@ final class LibraryStore {
         do {
             let playlist = try await API.createPlaylist(named: name)
             await refreshPlaylists()
-            if let track { await add(track, to: playlist) }
+            if let track { await add(track, to: playlist, allowDuplicate: true) }   // new: empty, nothing to check
             return nil
         } catch {
             return error.localizedDescription
@@ -353,45 +416,107 @@ final class LibraryStore {
         return detail.items.filter { entry in entry.song.listings.contains { keys.contains($0.key) } }
     }
 
-    /// Loads the rows of every playlist you may add to that is not loaded yet, so a picker can say which already have the
-    /// song. One request each, side by side; a playlist already opened costs nothing.
-    func loadMembership() async {
+    /// Which playlists have one song, as the server said for it: what the picker ticks without loading every playlist.
+    struct Membership: Equatable { let song: String; var rows: [UUID: [UUID]] }
+    private(set) var membership: Membership?
+
+    /// The rows of `playlist` that hold the song; nil while that is not known.
+    func itemIDs(of track: Track, in playlist: PlaylistSummary) -> [UUID]? {
+        if let rows = entries(of: track, in: playlist) { return rows.map(\.itemID) }
+        guard let membership, membership.song == track.id, playlist.canEdit else { return nil }
+        return membership.rows[playlist.id] ?? []
+    }
+
+    /// Learns which playlists have the song: one question to the server, for the playlists not already loaded. A server
+    /// from before that question, each of those playlists is loaded instead.
+    func loadMembership(of track: Track) async {
         let missing = playlists.filter { $0.canEdit && details[$0.id] == nil }.map(\.id)
+        guard !missing.isEmpty else { return }
+        let mine = account
+        if let rows = try? await API.containing(track.listings) {
+            guard mine == account else { return }
+            membership = Membership(song: track.id,
+                                    rows: Dictionary(rows.map { ($0.playlistID, $0.itemIDs) }, uniquingKeysWith: +))
+            return
+        }
         let loading = missing.map { id in Task { @MainActor in _ = await self.loadPlaylist(id) } }
         for task in loading { await task.value }
     }
 
+    private func tick(_ track: Track, _ playlist: UUID, _ change: ([UUID]) -> [UUID]) {
+        guard membership?.song == track.id else { return }
+        // read, then write: `membership?.rows[…] = change(membership?.rows[…])` reads it while it is being written, which
+        // Swift stops the app for ("Fatal access conflict", 17 Dec)
+        let rows = change(membership?.rows[playlist] ?? [])
+        membership?.rows[playlist] = rows
+    }
+
+    /// A change to a playlist's rows on screen only: a load that left before it must not undo it.
+    private func showRows(_ playlist: UUID, _ change: ([PlaylistEntry]) -> [PlaylistEntry]) {
+        guard let detail = details[playlist] else { return }
+        localEdits[playlist, default: 0] += 1
+        details[playlist] = detail.with(items: change(detail.items))
+    }
+
+    /// The playlist's count and length on screen, until the server's own list arrives.
+    private func count(_ playlist: UUID, by n: Int, seconds: Int) {
+        guard let i = playlists.firstIndex(where: { $0.id == playlist }) else { return }
+        playlists[i].songCount += n
+        playlists[i].duration += n * seconds
+    }
+
     /// Adds the song unless the playlist already has it: then it says so and adds nothing (`allowDuplicate`: the picker's
-    /// "Add Again", after asking; a song added twice is two rows).
+    /// "Add Again", after asking; a song added twice is two rows). The row, the count and the tick show before the server
+    /// answers (17 Dec: they came four requests later), and are taken out again if it refuses.
     func add(_ track: Track, to playlist: PlaylistSummary, allowDuplicate: Bool = false) async {
         if !allowDuplicate {
-            if details[playlist.id] == nil { _ = await loadPlaylist(playlist.id) }
-            if let already = entries(of: track, in: playlist), !already.isEmpty {
+            if itemIDs(of: track, in: playlist) == nil { await loadMembership(of: track) }
+            if let already = itemIDs(of: track, in: playlist), !already.isEmpty {
                 show("“\(track.title)” is already in “\(playlist.name)”", symbol: "exclamationmark.circle.fill")
                 return
             }
         }
+        let temporary = UUID()
+        let song = stored(track)
+        showRows(playlist.id) { $0 + [PlaylistEntry(itemID: temporary, song: song)] }
+        tick(track, playlist.id) { $0 + [temporary] }
+        count(playlist.id, by: 1, seconds: track.duration)
+        show("Added to “\(playlist.name)”", symbol: "checkmark.circle.fill")
         do {
-            try await API.add(track.listings, to: playlist.id)
-            show("Added to “\(playlist.name)”", symbol: "checkmark.circle.fill")
+            let ref = try await API.add(track.listings, to: playlist.id)
+            tick(track, playlist.id) { $0.map { $0 == temporary ? ref.itemID : $0 } }
+            if let detail = details[playlist.id] {
+                // with its real id: a queue playing this playlist gets the song too
+                let others = detail.items.filter { $0.itemID != temporary && $0.itemID != ref.itemID }
+                update(detail.with(items: others + [PlaylistEntry(itemID: ref.itemID, song: song.with(id: ref.songID))]))
+            } else if playingSource?() == "playlist:\(playlist.id.uuidString)" {
+                await loadPlaylist(playlist.id)   // playing it without having opened it: the queue still gets the song
+            }
             await refreshPlaylists()
-            await loadPlaylist(playlist.id)            // also brings the new song into the queue if this playlist is playing
         } catch {
+            showRows(playlist.id) { $0.filter { $0.itemID != temporary } }
+            tick(track, playlist.id) { $0.filter { $0 != temporary } }
+            count(playlist.id, by: -1, seconds: track.duration)
             show("Couldn't add to “\(playlist.name)”: \(error.localizedDescription)")
         }
     }
 
-    /// Takes the row out at once, then tells the server; a failure brings it back.
     func remove(_ entry: PlaylistEntry, from playlistID: UUID) async {
+        await remove(item: entry.itemID, titled: entry.song.title, from: playlistID)
+    }
+
+    /// Takes the row out at once, then tells the server; a failure brings it back.
+    func remove(item: UUID, titled title: String, from playlistID: UUID) async {
         if let detail = details[playlistID] {
-            update(detail.with(items: detail.items.filter { $0.itemID != entry.itemID }))
+            update(detail.with(items: detail.items.filter { $0.itemID != item }))
         }
+        membership?.rows[playlistID]?.removeAll { $0 == item }
         do {
-            try await API.remove(item: entry.itemID, from: playlistID)
+            try await API.remove(item: item, from: playlistID)
         } catch {
-            show("Couldn't remove “\(entry.song.title)”: \(error.localizedDescription)")
+            show("Couldn't remove “\(title)”: \(error.localizedDescription)")
+            await loadPlaylist(playlistID)
         }
-        await loadPlaylist(playlistID)
         await refreshPlaylists()
     }
 
@@ -489,4 +614,5 @@ final class LibraryStore {
 nonisolated struct PendingLike: Sendable {
     let keys: Set<String>
     let liked: Bool
+    var song: LibrarySong? = nil     // a like's row, for Liked Songs
 }

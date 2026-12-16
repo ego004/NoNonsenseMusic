@@ -2,8 +2,8 @@ import SwiftUI
 
 /// "Add to Playlist…" (Mac and iPhone), the Spotify way: every playlist you may add to, with a ✓ where it already has the
 /// song and a + where it does not. A + adds the song; a ✓ asks what to do (Add Again, which makes a second row, or Remove,
-/// which takes out every row of the song). The playlists' rows come from `LibraryStore.loadMembership`: ones you have
-/// opened are known at once, the rest load as the sheet opens, and their rows show a spinner until then.
+/// which takes out every row of the song). Which have it comes from `LibraryStore.loadMembership`: playlists you have
+/// opened are known at once, the server is asked about the rest in one question, and their rows wait for its answer.
 struct AddToPlaylistSheet: View {
     let track: Track
     @Environment(LibraryStore.self) private var library
@@ -63,13 +63,13 @@ struct AddToPlaylistSheet: View {
                 ForEach(editable) { playlist in row(playlist) }
             }
         }
-        .task { await library.loadMembership() }
+        .task { await library.loadMembership(of: track) }
         .confirmationDialog(asking.map { "Already in “\($0.name)”" } ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
                             titleVisibility: .visible, presenting: asking) { playlist in
             Button("Add Again") { Task { await library.add(track, to: playlist, allowDuplicate: true) } }
             Button("Remove from Playlist", role: .destructive) {
-                let rows = library.entries(of: track, in: playlist) ?? []
-                Task { for row in rows { await library.remove(row, from: playlist.id) } }
+                let rows = library.itemIDs(of: track, in: playlist) ?? []
+                Task { for row in rows { await library.remove(item: row, titled: track.title, from: playlist.id) } }
             }
             Button("Cancel", role: .cancel) {}
         } message: { playlist in
@@ -78,7 +78,7 @@ struct AddToPlaylistSheet: View {
     }
 
     private func row(_ playlist: PlaylistSummary) -> some View {
-        let rows = library.entries(of: track, in: playlist)
+        let rows = library.itemIDs(of: track, in: playlist)
         return Button {
             if let rows, !rows.isEmpty { asking = playlist } else { Task { await library.add(track, to: playlist) } }
         } label: {

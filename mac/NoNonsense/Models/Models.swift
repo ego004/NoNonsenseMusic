@@ -182,6 +182,14 @@ nonisolated struct LibrarySong: Codable, Sendable, Equatable {
     let at: String?
 }
 
+extension LibrarySong {
+    /// The same row under the server's id.
+    nonisolated func with(id: UUID) -> LibrarySong {
+        LibrarySong(id: id, title: title, artists: artists, duration: duration, best: best, listings: listings,
+                    image: image, liked: liked, at: at)
+    }
+}
+
 nonisolated struct SongRef: Codable, Sendable {
     let songID: UUID
     enum CodingKeys: String, CodingKey { case songID = "song_id" }
@@ -241,8 +249,8 @@ nonisolated struct PlaylistMember: Decodable, Hashable, Identifiable, Sendable {
 nonisolated struct PlaylistSummary: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     let name: String
-    let songCount: Int
-    let duration: Int                 // seconds, every song added up
+    var songCount: Int                // changed on screen as a song is added, before the server answers
+    var duration: Int                 // seconds, every song added up
     let thumbnail: String?            // an uploaded cover's URL; nil: the app draws a 2×2 grid
     var isPublic = false              // anyone signed in can open it by its id (AUTH-3)
     /// Yours: "owner". Shared with you: "editor" (add, remove, reorder songs) or "viewer" (look and play).
@@ -325,6 +333,13 @@ nonisolated struct PlaylistDetail: Codable, Sendable, Equatable {
                        thumbnail: thumbnail, isPublic: isPublic, role: role, kind: kind, source: source, sourceID: sourceID,
                        items: items)
     }
+}
+
+/// POST /playlists/containing [PlaylistRows]: a playlist that has a song, and the rows that hold it.
+nonisolated struct PlaylistRows: Codable, Sendable {
+    let playlistID: UUID
+    let itemIDs: [UUID]
+    enum CodingKeys: String, CodingKey { case playlistID = "playlist_id"; case itemIDs = "item_ids" }
 }
 
 /// POST /playlists/{id}/items [PlaylistItemRef]

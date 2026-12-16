@@ -27,6 +27,9 @@ class Library extends ChangeNotifier {
   final Map<String, int> _localEdits = {}; // per playlist: a response older than an edit on screen is dropped
   /// The player sets this: a playing playlist's queue follows edits made anywhere.
   void Function(PlaylistDetail)? playlistChanged;
+  /// Which list the queue came from (`playlist:<id>`), so a song added to the playlist that is playing reaches the queue
+  /// even when this app has not opened it (a queue restored from last time).
+  String? Function()? playingSource;
 
   /// Where an action that did not go through says so (main.dart: the player's message chip). Without it a like, an add
   /// or a delete that failed looked as if nothing had happened, or as if it had worked.
@@ -107,6 +110,8 @@ class Library extends ChangeNotifier {
     playlists = [];
     details.clear();
     _songIds.clear();
+    _pending.clear();
+    _membership = null;
     _likedKeys = {};
     _localEdits.clear();
     notifyListeners();
@@ -118,7 +123,7 @@ class Library extends ChangeNotifier {
     try {
       final r = await Future.wait([Api.liked(), Api.recent()]);
       if (account != _account) return;
-      liked = r[0];
+      liked = _withPending(r[0]); // a like still on its way is not in this answer yet
       recent = r[1];
       final fresh = await Api.playlists();
       if (account != _account) return;
@@ -137,9 +142,29 @@ class Library extends ChangeNotifier {
     _likedKeys = {for (final s in liked) ...s.track.listings.map((l) => l.key)};
     for (final s in [...liked, ...recent]) {
       for (final l in s.track.listings) {
-        _songIds[l.key] = s.songId;
+        if (s.songId.isNotEmpty) _songIds[l.key] = s.songId; // empty: a like the server has not named yet
       }
     }
+  }
+
+  /// Likes and unlikes the server has not answered yet, by song: what Liked Songs shows whatever a reload says meanwhile.
+  final Map<String, (Track, bool)> _pending = {};
+
+  static bool _sameSong(Track a, Track b) {
+    final keys = {for (final l in a.listings) l.key};
+    return b.listings.any((l) => keys.contains(l.key));
+  }
+
+  List<LibrarySong> _withPending(List<LibrarySong> server) {
+    var shown = server;
+    for (final (track, like) in _pending.values) {
+      if (!like) {
+        shown = [for (final s in shown) if (!_sameSong(track, s.track)) s];
+      } else if (!shown.any((s) => _sameSong(track, s.track))) {
+        shown = [LibrarySong('', track), ...shown];
+      }
+    }
+    return shown;
   }
 
   // Kept between launches (16 Dec): the app opens on your library, not on an empty window while it is asked for.
@@ -172,12 +197,16 @@ class Library extends ChangeNotifier {
 
   Future<void> toggleLike(Track t) async {
     final was = isLiked(t);
-    // the heart changes before the call, so the screen does not wait for the network
+    // the heart and Liked Songs change before the call, so the screen does not wait for the network
+    final index = liked.indexWhere((s) => _sameSong(t, s.track));
+    final taken = index < 0 ? null : liked[index];
     if (was) {
       _likedKeys.removeAll(t.listings.map((l) => l.key));
     } else {
       _likedKeys.addAll(t.listings.map((l) => l.key));
     }
+    _pending[t.id] = (t, !was);
+    liked = _withPending(liked);
     notifyListeners();
     final previous = _turns[t.id];
     final turn = () async {
@@ -191,13 +220,19 @@ class Library extends ChangeNotifier {
           for (final l in t.listings) {
             _songIds[l.key] = id;
           }
+          liked = [for (final s in liked) s.songId.isEmpty && _sameSong(t, s.track) ? LibrarySong(id, s.track) : s];
         }
       } catch (e) {
-        // the server never got it: the heart goes back to what it was
+        // the server never got it: the heart and the list go back to what they were
+        _pending.remove(t.id);
         if (was) {
           _likedKeys.addAll(t.listings.map((l) => l.key));
+          if (taken != null && !liked.any((s) => _sameSong(t, s.track))) {
+            liked = [...liked]..insert(index.clamp(0, liked.length), taken);
+          }
         } else {
           _likedKeys.removeAll(t.listings.map((l) => l.key));
+          liked = [for (final s in liked) if (!_sameSong(t, s.track)) s];
         }
         notifyListeners();
         _failed('${was ? 'unlike' : 'like'} “${t.title}”', e);
@@ -207,7 +242,8 @@ class Library extends ChangeNotifier {
     await turn;
     if (_turns[t.id] != turn) return; // a newer press took over; that press refreshes
     _turns.remove(t.id);
-    await refresh();
+    _pending.remove(t.id);
+    unawaited(_save()); // the list on screen is already right: nothing is downloaded again
   }
 
   /// Loads a playlist's detail, returning false when it no longer exists for the user.
@@ -256,7 +292,7 @@ class Library extends ChangeNotifier {
     try {
       final p = await Api.create(name);
       await _refreshPlaylists();
-      if (adding != null) await add(adding, p.id);
+      if (adding != null) await add(adding, p.id, allowDuplicate: true); // new: empty, nothing to check
       return null;
     } catch (e) {
       return e.toString();
@@ -324,34 +360,90 @@ class Library extends ChangeNotifier {
   /// rows have not been loaded ([loadMembership]).
   List<String>? entriesOf(Track t, String playlist) {
     final d = details[playlist];
-    if (d == null) return null;
-    final keys = t.listings.map((l) => l.key).toSet();
-    return [for (final (id, track) in d.items) if (track.listings.any((l) => keys.contains(l.key))) id];
+    if (d != null) {
+      final keys = t.listings.map((l) => l.key).toSet();
+      return [for (final (id, track) in d.items) if (track.listings.any((l) => keys.contains(l.key))) id];
+    }
+    final m = _membership;
+    if (m == null || m.$1 != t.id || !playlists.any((p) => p.id == playlist && p.canEdit)) return null;
+    return m.$2[playlist] ?? const [];
   }
 
-  /// Loads the rows of every playlist the user may add to that is not loaded yet, so the picker can say which already have
-  /// the song. Side by side; a playlist already opened costs nothing.
-  Future<void> loadMembership() async {
+  /// Which playlists have one song, as the server said for it: what the picker ticks without loading every playlist.
+  (String, Map<String, List<String>>)? _membership;
+  int _adding = 0; // names the rows the server has not named yet
+
+  /// Learns which playlists have [of]: one question to the server, for the playlists not already loaded. A server from
+  /// before that question, each of those playlists is loaded instead.
+  Future<void> loadMembership(Track of) async {
     final missing = [for (final p in playlists) if (p.canEdit && details[p.id] == null) p.id];
-    await Future.wait([for (final id in missing) loadPlaylist(id)]);
+    if (missing.isEmpty) return;
+    try {
+      final rows = await Api.containing(of.listings);
+      _membership = (of.id, rows);
+      notifyListeners();
+    } catch (_) {
+      await Future.wait([for (final id in missing) loadPlaylist(id)]);
+    }
+  }
+
+  /// The playlist's count and length on screen, until the server's own list arrives.
+  void _count(String playlist, int by, num seconds) {
+    playlists = [
+      for (final p in playlists)
+        p.id != playlist
+            ? p
+            : PlaylistSummary(p.id, p.name, p.songCount + by, p.duration + (by * seconds).round(),
+                public: p.public, role: p.role, kind: p.kind, source: p.source, sourceId: p.sourceId),
+    ];
+  }
+
+  /// A change to a playlist's rows on screen only: a load that left before it must not undo it.
+  void _show(String playlist, List<(String, Track)> Function(List<(String, Track)>) change) {
+    final d = details[playlist];
+    if (d == null) return;
+    _localEdits[playlist] = (_localEdits[playlist] ?? 0) + 1;
+    details[playlist] = d.withItems(change(d.items));
   }
 
   /// Adds the song unless the playlist already has it: then it says so and adds nothing ([allowDuplicate]: the picker's
-  /// "Add Again", after asking; a song added twice is two rows). True when it was added.
+  /// "Add Again", after asking; a song added twice is two rows). True when it was added. The row and the count are on
+  /// screen before the server answers, and taken out again if it refuses.
   Future<bool> add(Track t, String playlist, {bool allowDuplicate = false}) async {
     if (!allowDuplicate) {
-      if (details[playlist] == null) await loadPlaylist(playlist);
+      if (entriesOf(t, playlist) == null) await loadMembership(t);
       if (entriesOf(t, playlist)?.isNotEmpty ?? false) {
         problem?.call('“${t.title}” is already in “${_nameOf(playlist)}”');
         return false;
       }
     }
+    final temporary = 'adding:${_adding++}';
+    void tick(List<String> Function(List<String>) change) {
+      final m = _membership;
+      if (m != null && m.$1 == t.id) m.$2[playlist] = change(m.$2[playlist] ?? const []);
+    }
+
+    _show(playlist, (rows) => [...rows, (temporary, t)]);
+    tick((ids) => [...ids, temporary]);
+    _count(playlist, 1, t.duration);
+    notifyListeners();
     try {
-      await Api.add(t.listings, playlist);
+      final item = await Api.add(t.listings, playlist);
+      tick((ids) => [for (final id in ids) id == temporary ? item : id]);
+      final d = details[playlist];
+      // now with its id: a queue playing this playlist gets the song too
+      if (d != null) {
+        _update(d.withItems([...d.items.where((i) => i.$1 != temporary && i.$1 != item), (item, t)]));
+      } else if (playingSource?.call() == 'playlist:$playlist') {
+        await loadPlaylist(playlist); // playing it without having opened it: the queue still gets the song
+      }
       await _refreshPlaylists();
-      await loadPlaylist(playlist);
       return true;
     } catch (e) {
+      _show(playlist, (rows) => [for (final row in rows) if (row.$1 != temporary) row]);
+      tick((ids) => [for (final id in ids) if (id != temporary) id]);
+      _count(playlist, -1, t.duration);
+      notifyListeners();
       _failed('add to “${_nameOf(playlist)}”', e);
       return false;
     }
@@ -359,7 +451,9 @@ class Library extends ChangeNotifier {
 
   Future<void> remove(String itemId, String playlist) async {
     final d = details[playlist];
+    _membership?.$2[playlist]?.remove(itemId);
     if (d != null) _update(d.withItems(d.items.where((i) => i.$1 != itemId).toList()));
+    notifyListeners();
     try {
       await Api.remove(itemId, playlist);
       await _refreshPlaylists();

@@ -118,6 +118,7 @@ final class Player {
             MainActor.assumeIsolated { self?.queueNext() }
         }
         setUpRemoteCommands()
+        library.playingSource = { [weak self] in self?.order.source }
         // a playlist you edit while it plays: the queue follows (PlayQueue.sync ignores other playlists)
         library.playlistChanged = { [weak self] detail in
             self?.syncQueue(source: detail.queueSource, items: zip(detail.keys, detail.tracks).map { (key: $0, track: $1) })

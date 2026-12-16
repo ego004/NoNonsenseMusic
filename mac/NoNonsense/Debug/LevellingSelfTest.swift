@@ -141,6 +141,19 @@ extension SelfTest {
             check("hearts: four likes in a row all stay filled under one reload",
                   LibraryStore.hearts(server: [], pending: ["p", "q", "r", "s"].map { PendingLike(keys: [$0], liked: true) }) == ["p", "q", "r", "s"])
 
+            // the same for Liked Songs itself (17 Dec): the row shows at once, so a reload must not take it away
+            let row = Listing(source: "jiosaavn", id: "liked-1", title: "Row", artists: ["A"], album: nil, duration: 200,
+                              popularity: nil, image: nil)
+            let liking = LibrarySong(id: UUID(), title: "Row", artists: ["A"], duration: 200, best: row, listings: [row],
+                                     image: nil, liked: true, at: nil)
+            let coming = PendingLike(keys: [row.key], liked: true, song: liking)
+            check("Liked Songs: a like still on its way stays in the list when a reload does not have it yet",
+                  LibraryStore.liked(server: [], pending: [coming]) == [liking])
+            check("Liked Songs: …and is not listed twice once the reload has it",
+                  LibraryStore.liked(server: [liking], pending: [coming]) == [liking])
+            check("Liked Songs: an unlike still on its way stays out of the list",
+                  LibraryStore.liked(server: [liking], pending: [PendingLike(keys: [row.key], liked: false)]).isEmpty)
+
             // B2b. true peak: a quarter-rate tone whose samples all sit at 85% while the wave between them reaches 120%
             @MainActor func truePeak(_ x: [Float], from: Int, to: Int) -> Float {         // an independent measure: 16×, 64-tap Hann sinc
                 var peak: Float = 0
