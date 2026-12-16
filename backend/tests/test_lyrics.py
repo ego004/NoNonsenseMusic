@@ -31,12 +31,14 @@ INSTRUMENTAL = {"instrumental": True, "plainLyrics": None, "syncedLyrics": None}
 @pytest.fixture
 def lrclib(monkeypatch):
     """Set what the fake LRCLIB answers: a status and body, or an exception. Record every request."""
-    state = {"status": 404, "body": {"name": "TrackNotFound"}, "raise": None, "requests": []}
+    state = {"status": 404, "body": {"name": "TrackNotFound"}, "raise": None, "requests": [], "search": None}
 
     def handler(request):
         state["requests"].append(request)
         if state["raise"]:
             raise state["raise"]
+        if request.url.path.endswith("/search") and state["search"] is not None:
+            return httpx.Response(200, json=state["search"])
         return httpx.Response(state["status"], json=state["body"])
     monkeypatch.setattr(lyrics, "http", SharedClient(transport=httpx.MockTransport(handler)))
     return state
@@ -481,3 +483,48 @@ async def test_a_song_of_the_same_name_and_length_by_an_artist_the_video_never_n
     found, _ = await lyrics.find_lyrics(LyricsRequest(song_name="The Weeknd - Blinding Lights (Official Video)",
                                                       artist_name="TheWeekndVEVO", song_duration=263))
     assert not found.lines and ("Blinding Lights", "Rising Insane", 263) not in asked
+
+
+# ---------- LRCLIB's search, when the exact lookup misses ----------
+
+def hit(title="Night Harbour", artist="Alex", duration=201.0, synced=True):
+    return {"trackName": title, "artistName": artist, "duration": duration,
+            "syncedLyrics": TIMED["syncedLyrics"] if synced else None, "plainLyrics": TIMED["plainLyrics"]}
+
+
+@pytest.mark.anyio
+async def test_a_miss_is_searched_for_by_the_plain_title_and_first_artist(lrclib, youtube):
+    lrclib["search"] = [hit(artist="Alex, Sam")]
+    reply = await find(song(None, 'Night Harbour (From "Some Film")', "Alex, Sam", 200))
+    assert (reply.lyrics_source, reply.synced, texts(reply)) == ("lrclib", True, ["first words", "second words"])
+    asked = lrclib["requests"][1].url.params
+    assert (asked["track_name"], asked["artist_name"]) == ("Night Harbour", "Alex")
+
+
+@pytest.mark.anyio
+async def test_the_search_takes_timed_words_over_plain_ones(lrclib, youtube):
+    lrclib["search"] = [hit(duration=200.0, synced=False), hit(duration=202.0)]
+    assert (await find(song(None, "Night Harbour", "Alex", 200))).synced
+
+
+@pytest.mark.anyio
+async def test_the_search_turns_down_another_length_song_or_artist(lrclib, youtube):
+    lrclib["search"] = [hit(duration=240.0), hit(title="Night Harbour - Remix"), hit(artist="Somebody Else")]
+    reply = await find(song(None, "Night Harbour", "Alex", 200))
+    assert reply.lines == [] and lrclib["requests"][1].url.path.endswith("/search")
+
+
+# ---------- BUG-5: an overloaded LRCLIB is not an answer of "no lyrics" (`complete` False: nothing is stored) ----------
+
+@pytest.mark.anyio
+async def test_lrclib_overloaded_for_the_lookup_and_the_search_is_asked_again_later(lrclib, youtube):
+    lrclib.update(status=503, body={"name": "ServerOverloaded"})
+    found, complete = await lyrics.find_lyrics(song(None, "Night Harbour", "Alex", 200))
+    assert (found.lines, complete) == ([], False)
+
+
+@pytest.mark.anyio
+async def test_a_search_that_answers_with_nothing_is_an_answer(lrclib, youtube):
+    lrclib.update(status=503, body={"name": "ServerOverloaded"}, search=[])
+    _, complete = await lyrics.find_lyrics(song(None, "Night Harbour", "Alex", 200))
+    assert complete

@@ -11,9 +11,6 @@ import logging
 import re
 import time
 
-from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError, ExtractorError
-
 from music_backend.core.settings import settings
 from music_backend.models import ArtistDetail, ArtistRef, Listing
 from music_backend.services.matching import to_song
@@ -43,6 +40,12 @@ CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]+$")
 
 logger = logging.getLogger(__name__)
 http = SharedClient(timeout = REQUEST_TIMEOUT, headers = {"User-Agent" : USER_AGENT})
+
+def YoutubeDL(options: dict):
+    """yt-dlp, loaded at its first use: a hosted server never needs it (6 MB, 17 Dec). Tests put their own here."""
+    from yt_dlp import YoutubeDL
+    return YoutubeDL(options)
+
 
 async def search(query: str) -> list[Listing]:
     """Search plain YouTube (videos only): each video as a listing, its song and artist read from its title (to_listing)."""
@@ -77,6 +80,7 @@ async def get_artist(artist_id: str) -> ArtistDetail | None:
 
 def get_artist_blocking(artist_id: str) -> ArtistDetail | None:
     """Fetch the channel page with yt-dlp, translating errors: None for a channel that does not exist."""
+    from yt_dlp.utils import DownloadError
     opts = {"extract_flat" : True, "quiet" : True, "no_warnings" : True,
             "playlistend" : 20, "socket_timeout": SOCKET_TIMEOUT}
     try:
@@ -287,6 +291,7 @@ async def get_song_url(song_id: str) -> str:
 
 def extract_audio_url(song_id: str) -> str:
     """Fetch the audio URL with yt-dlp, translating its errors into the two source errors."""
+    from yt_dlp.utils import DownloadError
     try:
         with YoutubeDL({**YTDLP_OPTIONS, "socket_timeout": SOCKET_TIMEOUT}) as ydl:
             info = ydl.extract_info(WATCH_URL + song_id, download=False)
@@ -299,12 +304,13 @@ def extract_audio_url(song_id: str) -> str:
         raise SourceUnavailable("YouTube returned no audio URL") from e
 
 
-def _missing_or_raise(error: DownloadError) -> bool:
+def _missing_or_raise(error: "DownloadError") -> bool:
     """Translate yt-dlp's repeated error shapes; return True for a missing video/channel.
 
     All yt-dlp entry points use the same distinction: a bot block is temporary source trouble,
     a known 400/404 is absent content, and every other error is a source failure.
     """
+    from yt_dlp.utils import ExtractorError
     text = str(error)
     inner = error.exc_info[1] if error.exc_info else None
     if "not a bot" in text:

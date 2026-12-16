@@ -3,10 +3,12 @@
 No network access: each source module's `radio` function is replaced, so a test can give a source
 its own reply or its own failure.
 """
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
 from music_backend.core import db
+from music_backend.services import autoplay
 from music_backend.models import Listing
 from music_backend.sources import SongNotFound, SourceBlocked, SourceUnavailable, jiosaavn, ytmusic
 from conftest import TEST_URL, sign_up
@@ -255,3 +257,49 @@ def test_radio_rate_limit(client, monkeypatch):
     r = client.post("/radio", json=radio())
     assert r.status_code == 429
     assert "Retry-After" in r.headers
+
+
+# ---------- what you heard lately comes last (16 Dec: "autoplay is repetitive") ----------
+
+def played(client, copy, days_ago=0):
+    """A play of this copy, `days_ago` days back."""
+    r = client.post("/events", json={"type": "play", "position": 0, "listings": [copy.model_dump()]})
+    assert r.status_code == 200, r.text
+    with psycopg.connect(TEST_URL) as conn:
+        conn.execute("UPDATE events SET at = now() - make_interval(days => %s) WHERE song_id = %s AND user_id = %s",
+                     [days_ago, r.json()["song_id"], client.get("/auth/me").json()["id"]])
+
+
+def copy_of(id, title, source="jiosaavn"):
+    return Listing(source=source, id=id, title=title, artists=["Alex"], album=None, duration=200, popularity=None)
+
+
+def ids(r):
+    return [s["best"]["id"] for s in r.json()["songs"]]
+
+
+def test_radio_puts_what_you_heard_lately_last_the_longest_ago_first(client, monkeypatch):
+    monkeypatch.setattr(autoplay, "JUST_PLAYED", 1)
+    ten, three = copy_of("ten", "Heard Ten Days Back"), copy_of("three", "Heard Three Days Back")
+    month, now = copy_of("month", "Heard Last Month"), copy_of("now", "Heard Just Now")
+    played(client, ten, 10), played(client, three, 3), played(client, month, 40), played(client, now)
+    set_radio(monkeypatch, jiosaavn, [listing("seed"), three, ten, now, copy_of("new1", "Never Heard One"), month,
+                                      copy_of("new2", "Never Heard Two")])
+    # not heard for over two weeks counts as new again; what was just played is not given at all
+    assert ids(client.post("/radio", json=radio())) == ["new1", "month", "new2", "ten", "three"]
+
+
+def test_radio_a_station_you_have_heard_all_of_is_not_empty(client, monkeypatch):
+    monkeypatch.setattr(autoplay, "JUST_PLAYED", 0)
+    older, newer = copy_of("older", "Old Favourite"), copy_of("newer", "New Favourite")
+    played(client, older, 9), played(client, newer, 2)
+    set_radio(monkeypatch, jiosaavn, [listing("seed"), newer, older])
+    assert ids(client.post("/radio", json=radio())) == ["older", "newer"]
+
+
+def test_radio_knows_a_just_played_song_from_another_copy(client, monkeypatch):
+    played(client, copy_of("mine", 'Night Harbour (From "Some Film")'))
+    set_radio(monkeypatch, jiosaavn, [listing("seed"), copy_of("other-upload", "Night Harbour", "ytmusic"),
+                                      copy_of("remix", "Night Harbour - Remix", "ytmusic")])
+    assert ids(client.post("/radio", json=radio())) == ["remix"]                 # a remix is another song
+    assert ids(client.post("/radio", json=radio() | {"skip_recent": False})) == ["other-upload", "remix"]

@@ -215,3 +215,48 @@ async def test_copies_stored_before_get_their_words_at_start(pool):
         words = (await (await conn.execute("SELECT words FROM listings WHERE song_id = %s", [song_id])).fetchone())["words"]
     assert words == sorted(normalise(f"Old Song Zayn{t}").split())
     assert f"zayn{t}" in library.vocabulary.alike(f"zayn{t}x")                  # a typo of it is found too
+
+
+# ---------- half-typed words, and the songs you play (17 Dec) ----------
+
+def play(me, copy, times=1):
+    for _ in range(times):
+        assert me("POST", "/events", json={"type": "play", "position": 0, "listings": [copy.model_dump()]}).status_code == 200
+
+
+def titles(songs):
+    return [s["title"] for s in songs]
+
+
+def test_the_word_you_are_still_typing_matches_its_start(client):
+    me, t = Person(client), tag()
+    me.like(listing("jiosaavn", f"k-{t}", "Kesariya", [f"Arijit {t}"]))
+    assert titles(me.search(f"{t} kes")) == ["Kesariya"]
+    assert titles(me.search(f"{t} arij")) == ["Kesariya"]                       # an artist's name too
+    assert me.search(f"kes {t}") == []                                          # only the last word is half typed
+    assert me.search(f"{t} k") == []                                            # one letter says too little
+
+
+def test_the_song_you_play_most_comes_first(client):
+    me, t = Person(client), tag()
+    often, newer = listing("jiosaavn", f"o-{t}", "Night One", [f"Singer {t}"]), listing("jiosaavn", f"n-{t}", "Night Two", [f"Singer {t}"])
+    me.like(often), me.like(newer)                                              # liked later, so first without plays
+    play(me, often, 2)
+    assert titles(me.search(f"{t} night")) == ["Night One", "Night Two"]
+
+
+def test_a_song_you_keep_playing_is_yours_without_a_like(client):
+    me, stranger, t = Person(client), Person(client), tag()
+    kept, once = listing("jiosaavn", f"k-{t}", "Harbour Kept", [f"Singer {t}"]), listing("jiosaavn", f"x-{t}", "Harbour Once", [f"Singer {t}"])
+    play(me, kept, library.PLAYS_THAT_MAKE_IT_YOURS), play(me, once, library.PLAYS_THAT_MAKE_IT_YOURS - 1)
+    songs = me.search(f"{t} harbour")
+    assert [(s["title"], s["in_library"]) for s in songs] == [("Harbour Kept", True)]
+    assert stranger.search(f"{t} harbour") == []                                # your plays, no one else's
+
+
+def test_a_half_typed_word_ranks_like_a_whole_one_among_your_songs(client):
+    me, t = Person(client), tag()
+    often, other = listing("jiosaavn", f"b-{t}", "Starboy", [f"Singer {t}"]), listing("jiosaavn", f"s-{t}", "Star Shopping", [f"Singer {t}"])
+    me.like(often), me.like(other)
+    play(me, often, 2)
+    assert titles(me.search(f"{t} star")) == ["Starboy", "Star Shopping"]       # "Star" whole does not put it first

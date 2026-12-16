@@ -7,11 +7,12 @@ from typing import get_args, Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from psycopg import errors
 
 from music_backend.core import db, ratelimit
-from music_backend.services import auth, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import
+from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import
 from music_backend.services.matching import (rank_songs, merge_youtube, rank_albums, rank_artists, artists_by_name, by_relevance,
                                              coverage, artists_match, library_first)
 from music_backend.models import (SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, Listing, SearchResponse,
@@ -47,6 +48,7 @@ async def lifespan(app: FastAPI):
         if filled := await library.fill_core_titles(conn):        # what songs are found by (migrations/0007)
             logger.info("songs: core titles given to %d stored songs", filled)
     app.state.pool = pool
+    search_answers.clear()
     app.state.limits = ratelimit.Limiter()                        # rate limits (core/ratelimit.py): counts in memory
     app.state.served = served.ServedListings()                    # what search etc. returned: the only copies stored
     app.state.url_cache = cache.ListingURLCache(SOURCES, pool)   # one cache for every request; it borrows connections from the pool
@@ -92,6 +94,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="music", lifespan=lifespan)
+# The library's replies are the large ones: 598 liked songs were 907 KB, 174 KB compressed, for 42 ms of the hosted
+# server's one slow core (16 Dec). Level 1: level 5 saved 22 KB more for three times the time
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=1)
 # INFO for everything. httpx logs every request it sends at INFO ("HTTP Request: …", with the search text in the URL):
 # WARNING for it, so the log keeps what matters (it was 80 of 2,178 lines, 7 Oct). Nothing logged here carries a
 # search text, song name, username, address or token: lengths and ids say enough to debug with.
@@ -194,6 +199,9 @@ async def health(request: Request):
     return {"status": "ok"}
 
 
+search_answers = cache.SearchCache()          # what the sources answered lately; emptied when the server starts
+
+
 async def search_one(name: SourceName, source, q: str, *, songs: bool = True, albums: bool = True,
                      artists: bool = True
                      ) -> tuple[list[Listing], list[AlbumRef], list[ArtistRef], SearchSourceInfo]:
@@ -210,7 +218,7 @@ async def search_one(name: SourceName, source, q: str, *, songs: bool = True, al
 
     async def run(kind: str, fn) -> None:
         try:
-            found[kind] = await fn(q)
+            found[kind] = await search_answers((name, kind, q.strip().casefold()), lambda: fn(q))
         except Exception as e:
             logger.warning("%s %s search failed (query of %d characters): %s", name, kind, len(q), type(e).__name__)
             errors[kind] = type(e).__name__
@@ -294,7 +302,7 @@ async def search(q: str, request: Request, user: Annotated[User, Depends(per_acc
 async def top_result(q: str) -> Listing | None:
     """YouTube Music's top result for a search (ytmusic.top_result), or None: it never fails a search."""
     try:
-        return await ytmusic.top_result(q)
+        return await search_answers(("ytmusic", "top", q.strip().casefold()), lambda: ytmusic.top_result(q))
     except Exception as e:
         logger.warning("ytmusic top result failed (query of %d characters): %s", len(q), type(e).__name__)
         return None
@@ -329,7 +337,7 @@ async def ranked_search(q: str, youtube: bool = False, filter: str = "all"
     # nothing from the music sources has most of what was typed: plain YouTube too, where uploads like a fan's remix
     # live ("who cares if you exist eisu remix": only YouTube had it, 13 Oct). A search the music sources answer well
     # never waits for it
-    if not videos and want["songs"] and "youtube" not in active and max((coverage(q, s) for s in songs), default=0) < 0.8:
+    if not videos and want["songs"] and "youtube" not in active and max((coverage(q, s, typing=True) for s in songs), default=0) < 0.8:
         song_listings, _, _, info = await search_one("youtube", SOURCES["youtube"], q, albums=False, artists=False)
         sources.append(info)
         videos = song_listings
@@ -527,28 +535,32 @@ async def radio(body: RadioRequest, request: Request,
     of its first 15 songs by the seed artist, all plain videos), and 75% of the 106 videos it played were skipped
     (#24). YouTube Music's station spreads artists itself (14-20 in 25, measured on six seeds).
 
-    Dropped: the seed, the app's exclude list and (skip_recent, on unless the app turned it off) the account's last 50
-    played songs. The station is read as far past them as there are of them (STATION_DEPTH at most), so a station asked
-    again (the next refill, the song played another day) gives its next songs. Read only to its 22nd song, refills
+    Dropped: the seed and the app's exclude list. With skip_recent (on unless the app turned it off) also the account's
+    last 50 played songs, and songs heard in the last 14 days go after all the others (services/autoplay.py). The station
+    is read in full (STATION_DEPTH), so a station asked again (the next refill, the song played another day) gives songs
+    not heard lately first. Read only to its 22nd song, refills
     shrank (20, 16.5, 15.3, 13.7 songs) and a song played again after an hour of Autoplay got 1 to 3 (17 Oct).
     The reply keeps the station's order (rank_songs groups duplicates). 200 with fewer songs (possibly none: the app
     stops asking) is a normal answer; 502 only when the station was unreachable.
     """
     async with request.app.state.pool.connection() as conn:
         copies = await library.copies_of(conn, body.seed.source, body.seed.source_id)
-        exclude = await library.recent_listing_refs(conn, user.id) if body.skip_recent else set()
+        heard = await library.heard_songs(conn, user.id) if body.skip_recent else []
     video = await station_video(body.seed, copies)
     source, seed_id = ("ytmusic", video) if video else (body.seed.source, body.seed.source_id)
-    exclude |= {(ref.source, ref.source_id) for ref in body.exclude}
+    exclude = {(ref.source, ref.source_id) for ref in body.exclude}
     exclude |= {(body.seed.source, body.seed.source_id), (source, seed_id)}
     try:
         # one extra listing: every station leads with its own seed
-        listings = await SOURCES[source].radio(seed_id, min(body.limit + 1 + len(exclude), STATION_DEPTH))
+        # with a history, the whole station is read: that is where the songs you have not heard lately are
+        depth = STATION_DEPTH if heard else min(body.limit + 1 + len(exclude), STATION_DEPTH)
+        listings = await SOURCES[source].radio(seed_id, depth)
     except SourceUnavailable as e:
         logger.warning("%s unavailable while seeding radio from %r: %s", source, seed_id, e)
         raise HTTPException(status_code=502, detail=f"{source} is unavailable right now")
     # a video's id is the same on YouTube and YouTube Music: a song played as either is excluded
-    kept = [l for l in listings if (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude][: body.limit]
+    kept = [l for l in listings if (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude]
+    kept = autoplay.fresh_first(kept, heard)[: body.limit]
     songs = rank_songs([kept])
     remember_served(request, songs)
     return RadioResponse(songs = songs)

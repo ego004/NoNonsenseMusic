@@ -6,6 +6,7 @@ groups are ordered by Reciprocal Rank Fusion over the sources' ranked lists.
 import re
 import statistics
 import unicodedata
+from bisect import bisect_left
 from collections import defaultdict
 from functools import lru_cache
 from rapidfuzz import fuzz, process
@@ -43,6 +44,8 @@ OUTPLAYED = 10
 # "money" and "honey" (80) stay apart; a shorter word must be exact ("hi" and "ho": 67)
 TYPO_MIN_LENGTH = 4
 TYPO_SIMILARITY = 85
+# the word being typed also matches a longer word it starts, from this many letters
+PREFIX_MIN_LENGTH = 2
 # what a title has in brackets: "(From "Aashiqui 2")", "[Remastered]"
 _BRACKETED = re.compile(r"\s*[(\[][^)\]]*[)\]]")
 # who a title names as featured: "Drowning (feat. Kodak Black)", "Song ft. Someone"
@@ -321,12 +324,22 @@ class Vocabulary:
     def __init__(self) -> None:
         self._known: set[str] = set()
         self._by_length: dict[int, list[str]] = defaultdict(list)
+        self._sorted: list[str] | None = []             # the words in order, for starting_with; None after an add
 
     def add(self, words: list[str]) -> None:
         for word in words:
             if word not in self._known:
                 self._known.add(word)
                 self._by_length[len(word)].append(word)
+                self._sorted = None
+
+    def starting_with(self, start: str) -> list[str]:
+        """The known words a half-typed word starts: none for less than PREFIX_MIN_LENGTH letters."""
+        if len(start) < PREFIX_MIN_LENGTH:
+            return []
+        if self._sorted is None:
+            self._sorted = sorted(self._known)
+        return self._sorted[bisect_left(self._sorted, start):bisect_left(self._sorted, start + "\U0010ffff")]
 
     def alike(self, word: str) -> list[str]:
         """The word itself, then every known word found() takes for it: for TYPO_MIN_LENGTH letters or more, those
@@ -342,29 +355,36 @@ class Vocabulary:
                         if other != word)]
 
 
-def coverage(query: str, song: Song, lead: bool = False) -> float:
+def coverage(query: str, song: Song, lead: bool = False, typing: bool = False) -> float:
     """How much of what was typed a song contains, the best of the song's copies. A typed word in its title counts 1
     (typos allowed); one in an artist's name counts the share of that name the query has: "nav" is all of NAV but half
     of Nav Tyler. Counted together, "nav mad" found "Why You Mad" by Nav Tyler as fully as the song asked for, and
     plain YouTube, the only place NAV's "Mad" is, was never asked (24 Oct). lead=True leaves out who it features: every
-    artist but the first, and a title's "(feat. …)"."""
+    artist but the first, and a title's "(feat. …)". typing=True: the last word may be half typed, and is read as the
+    shortest word of the title or an artist that it starts."""
     words = normalise(query).split()
     if not words:
         return 1.0
-    typed = set(words)
     most = 0.0
     for listing in song.listings:
         title = words_of([_FEATURED.sub("", listing.title) if lead else listing.title])
         names = [name for name in (words_of([a]) for a in (listing.artists[:1] if lead else listing.artists)) if name]
+        said = words
+        if typing and len(words[-1]) >= PREFIX_MIN_LENGTH:
+            have = title.union(*names)
+            if words[-1] not in have:
+                whole = min((word for word in have if word.startswith(words[-1])), key = len, default = words[-1])
+                said = [*words[:-1], whole]
+        typed = set(said)
         shares = [sum(found(w, typed) for w in name) / len(name) for name in names]
         score = sum(1.0 if found(word, title) else
                     max((share for name, share in zip(names, shares) if found(word, name)), default = 0.0)
-                    for word in words)
+                    for word in said)
         most = max(most, score)
     return most / len(words)
 
 
-def by_relevance(songs: list[Song], query: str) -> list[Song]:
+def by_relevance(songs: list[Song], query: str, typing: bool = False) -> list[Song]:
     """Songs that contain more of what was typed first, in steps of a fifth. Within a step, songs it names by their
     title or first artist before those it names only by a featured artist; within those, the order they had.
 
@@ -373,7 +393,8 @@ def by_relevance(songs: list[Song], query: str) -> list[Song]:
     their features first: Gucci Mane's "Wake Up in the Sky" (with Kodak Black) for "kodak black", King's "KODAK" for
     "seedhe maut" (#25). A short query that every result contains keeps the order unchanged.
     """
-    return sorted(songs, key = lambda song: (-round(coverage(query, song) * 5), -round(coverage(query, song, lead = True) * 5)))
+    return sorted(songs, key = lambda song: (-round(coverage(query, song, typing = typing) * 5),
+                                             -round(coverage(query, song, lead = True, typing = typing) * 5)))
 
 
 def merge_youtube(songs: list[Song], videos: list[Listing]) -> list[Song]:
@@ -422,7 +443,7 @@ def library_first(songs: list[Song], mine: list[Song], query: str) -> list[Song]
         song.image = own.image or song.image
         song.in_library = True
         first.append(song)
-    return by_relevance(first, query) + rest
+    return by_relevance(first, query, typing = True) + rest
 
 
 # ---------- albums and artists: the same pipeline, over AlbumRefs and ArtistRefs ----------

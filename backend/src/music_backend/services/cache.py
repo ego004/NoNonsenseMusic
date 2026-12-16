@@ -259,6 +259,33 @@ class ListingURLCache:
                 logger.exception("prefetch %s %s failed", source, song_id)
 
 
+class SearchCache:
+    """What a source answered a search, kept a few minutes: switching the Search filter, opening Search again or typing a
+    query back asked every source again, 7 requests and 0.4-2 s each time (17 Dec). "Nothing" is an answer too (most
+    searches have no top result, and saying so took 400 ms); a failure raises, and is never kept."""
+
+    def __init__(self, seconds: float = 600, entries: int = 300):
+        self.seconds, self.entries = seconds, entries
+        self.kept: OrderedDict[tuple, tuple[float, object]] = OrderedDict()      # key -> (until, reply), oldest use first
+
+    async def __call__(self, key: tuple, ask):
+        """The kept reply for `key`, else what `ask()` (a coroutine function) answers now."""
+        kept = self.kept.get(key)
+        if kept is not None and kept[0] > time.monotonic():
+            self.kept.move_to_end(key)
+            reply = kept[1]
+        else:
+            reply = await ask()
+            self.kept[key] = (time.monotonic() + self.seconds, reply)
+            self.kept.move_to_end(key)
+            while len(self.kept) > self.entries:
+                self.kept.popitem(last=False)
+        return list(reply) if isinstance(reply, list) else reply       # a caller may reorder or extend its own
+
+    def clear(self) -> None:
+        self.kept.clear()
+
+
 class LyricsCache:
     """Store lyrics replies per song in the lyrics table.
 

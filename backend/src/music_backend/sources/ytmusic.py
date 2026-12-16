@@ -7,8 +7,6 @@ import re
 import threading
 import time
 import requests
-from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError, ExtractorError
 from ytmusicapi import YTMusic
 from ytmusicapi.exceptions import YTMusicServerError
 from music_backend.core.settings import settings
@@ -35,6 +33,12 @@ REQUEST_TIMEOUT = 2
 
 logger = logging.getLogger(__name__)
 http = SharedClient(timeout = REQUEST_TIMEOUT)   # one connection to YouTube Music, reused by every search
+
+def YoutubeDL(options: dict):
+    """yt-dlp, loaded at its first use: a hosted server never needs it (6 MB, 17 Dec). Tests put their own here."""
+    from yt_dlp import YoutubeDL
+    return YoutubeDL(options)
+
 
 async def search(query: str) -> list[Listing]:
     """Search YouTube Music (songs only) and return a list of listings."""
@@ -637,6 +641,7 @@ async def get_song_url(song_id: str) -> str:
 
 def extract_audio_url(song_id: str) -> str:
     """The blocking yt-dlp call, with its errors translated into our two source errors."""
+    from yt_dlp.utils import DownloadError, ExtractorError
     try:
         with YoutubeDL(YTDLP_OPTIONS) as ydl:
             info = ydl.extract_info(WATCH_URL + song_id, download=False)

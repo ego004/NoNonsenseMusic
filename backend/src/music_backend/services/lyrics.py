@@ -12,11 +12,17 @@ from collections.abc import AsyncIterator
 
 from music_backend.core.http_client import SharedClient
 from music_backend.models import LyricLine, LyricsRequest, LyricsResponse
-from music_backend.services.matching import normalise
+from music_backend.services.matching import artists_match, normalise
+from music_backend.services.spotify_import import core_title
 from music_backend.services.video_titles import without_video_labels
 from music_backend.sources import jiosaavn, ytmusic
 
 LRCLIB_URL = "https://lrclib.net/api/get"
+LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
+# seconds a search hit's length may differ from the song's: its words are timed to that length
+SEARCH_SLACK = 3
+_ARTIST_SPLIT = re.compile(r"\s*(?:,|&)\s*")
+_BRACKETS = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
 # an LRC timestamp: [mm:ss.xx]. Tag lines like [ar: Someone] have letters, so they never match
 STAMP = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 
@@ -33,14 +39,34 @@ async def get_lyrics_lrclib(song: LyricsRequest) -> LyricsResponse:
                                                   "duration": song.song_duration})
     # a miss is a 404 one time and a 503 "ServerOverloaded" the next: both mean "not here"
     if r.status_code in (404, 503):
-        raise LyricsNotFound(f"LRCLIB answered {r.status_code}")
-    r.raise_for_status()                         # anything else is unexpected: a 400 means a malformed request
-    found = r.json()
+        found = await search_lrclib(song)
+    else:
+        r.raise_for_status()                     # anything else is unexpected: a 400 means a malformed request
+        found = r.json()
     if found["syncedLyrics"]:
         return LyricsResponse(lyrics_source="lrclib", synced=True, lines=parse_lrc(found["syncedLyrics"]))
     if found["plainLyrics"]:
         return LyricsResponse(lyrics_source="lrclib", synced=False, lines=plain_lines(found["plainLyrics"]))
     return LyricsResponse(lyrics_source="lrclib", synced=False, lines=[])
+
+
+async def search_lrclib(song: LyricsRequest) -> dict:
+    """LRCLIB's search, for a song its exact lookup missed (that wants the title and artists spelled its way): asked by
+    the title without its brackets and the first artist, and only a hit with that song, that artist and that length is
+    taken, timed words first. On the hosted server it found 8 of 60 songs recorded as having none (17 Dec)."""
+    artist = _ARTIST_SPLIT.split(song.artist_name)[0]
+    title = core_title(song.song_name, [song.artist_name])
+    asked = _BRACKETS.sub("", song.song_name).strip() or song.song_name
+    r = await http.client.get(LRCLIB_SEARCH_URL, params={"track_name": asked, "artist_name": artist})
+    r.raise_for_status()          # overloaded is a failure, not "not here": nothing is stored, and it is asked again
+    hits = [h for h in r.json()
+            if (h["syncedLyrics"] or h["plainLyrics"])
+            and abs((h["duration"] or 0) - song.song_duration) <= SEARCH_SLACK
+            and core_title(h["trackName"], [h["artistName"]]) == title
+            and artists_match(_ARTIST_SPLIT.split(h["artistName"]), [artist])]
+    if not hits:
+        raise LyricsNotFound("LRCLIB does not have it")
+    return min(hits, key=lambda h: (not h["syncedLyrics"], abs(h["duration"] - song.song_duration)))
 
 
 async def get_lyrics_ytmusic(song: LyricsRequest) -> LyricsResponse:

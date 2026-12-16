@@ -304,24 +304,18 @@ async def copies_of(conn: AsyncConnection, source: str, source_id: str) -> list[
         {"source": source, "id": source_id})).fetchall()
 
 
-async def recent_listing_refs(conn: AsyncConnection, user_id: UUID, songs: int = 50) -> set[tuple[str, str]]:
-    """Return the (source, source_id) of every listing of the user's last `songs` played songs.
-
-    This set is the server-side exclusion for POST /radio: the station skips what the user played
-    most recently, even when the app's own exclude list was cut short.
-    """
-    rows = await (await conn.execute(
-        """SELECT l.source, l.source_id
-             FROM listings l
-            WHERE l.song_id IN (
-                SELECT song_id FROM (
-                    SELECT song_id, max(at) AS last_at FROM events
-                     WHERE user_id = %s AND type = 'play' AND at > now() - make_interval(days => %s)
-                     GROUP BY song_id ORDER BY last_at DESC LIMIT %s
-                ) recent)""",
-        [user_id, RECENT_DAYS, songs],
-    )).fetchall()
-    return {(r["source"], r["source_id"]) for r in rows}
+async def heard_songs(conn: AsyncConnection, user_id: UUID) -> list[dict]:
+    """Every song played in the last RECENT_DAYS, the latest first: when, its title and artists, its copies' ids. What
+    autoplay holds back (services/autoplay.py)."""
+    return await (await conn.execute(
+        """WITH played AS (SELECT song_id, max(at) AS last FROM events
+                            WHERE user_id = %s AND type = 'play' AND at > now() - make_interval(days => %s)
+                            GROUP BY song_id)
+           SELECT p.last, s.title, s.artists, array_agg(l.source) AS sources, array_agg(l.source_id) AS ids
+             FROM played p JOIN songs s ON s.id = p.song_id JOIN listings l ON l.song_id = s.id
+            GROUP BY s.id, p.last
+            ORDER BY p.last DESC""",
+        [user_id, RECENT_DAYS])).fetchall()
 
 
 async def _with_listings(conn: AsyncConnection, rows: list[dict]) -> list[LibrarySong]:
@@ -380,44 +374,59 @@ async def stored_covers(conn: AsyncConnection, listings: list[Listing]) -> dict[
 # At most this many of the user's songs go first: one short word ("love") can match hundreds in a large library, and
 # the sources' results stay within reach below them
 LIBRARY_SONGS = 20
+# plays in RECENT_DAYS from which a song is yours without a like or a playlist: one play may be an accident
+PLAYS_THAT_MAKE_IT_YOURS = 3
 
 
 async def matching_songs(conn: AsyncConnection, user_id: UUID, query: str, found: list[Song]) -> list[Song]:
-    """The songs of the user's library that match what was typed: liked, or in a playlist of theirs or one shared with
-    them, with a copy holding every typed word as found() takes it (typos allowed: matching.coverage's rule). Those the
-    sources also `found` come first, in their order, then the most recently liked or added; LIBRARY_SONGS at most.
+    """The user's own songs that match what was typed: liked, in a playlist of theirs or one shared with them, or played
+    PLAYS_THAT_MAKE_IT_YOURS times lately; with a copy holding every typed word as found() takes it (typos allowed:
+    matching.coverage's rule), the last word also as the start of one (it may be half typed). The most played come
+    first, then those the sources also `found`, in their order, then the most recently liked, added or played;
+    LIBRARY_SONGS at most.
 
-    One query through indexes, then the songs' copies. For each typed word, `vocabulary` gives the words found() would take, and the GIN
-    index on listings.words the copies holding one of them; the user's likes and playlist items, each read through its
-    own index, say which are theirs. Comparing every song of the library with what was typed instead (in the database,
-    the typo rule there too) cost 15–20 ms for 2,000 songs, 40–80 ms for 5,000 and 150 ms for 10,000. This adds 6–15 ms
-    to a search for 2,000 to 10,000 songs, about 3 ms of it finding each typed word's alike words among 23,000; 15–30 ms
-    for one common word 20 of yours have ("love"). Measured with 500,000 stored copies on a Windows PC (18 Oct, #26).
+    Indexed queries, then the songs' copies. For each typed word, `vocabulary` gives the words that would do, and the GIN
+    index on listings.words the copies holding one of them; only those songs' likes, playlist rows and plays are read.
+    Comparing every song of the library with what was typed instead cost 15-20 ms for 2,000 songs and 150 ms for 10,000.
     """
-    words = list(dict.fromkeys(normalise(query).split()))
-    if not words:
+    typed = normalise(query).split()
+    if not typed:
         return []
+    words = list(dict.fromkeys(typed))
     alike = {f"w{i}": vocabulary.alike(word) for i, word in enumerate(words)}
+    last = f"w{words.index(typed[-1])}"
+    alike[last] = [*alike[last], *vocabulary.starting_with(typed[-1])]
     keys = [(listing.source, listing.id) for song in found for listing in song.listings]
     rows = await (await conn.execute(
         f"""WITH found AS (SELECT l.song_id, min(k.place) AS place
                              FROM unnest(%(sources)s::text[], %(ids)s::text[]) WITH ORDINALITY AS k(source, source_id, place)
                              JOIN listings l ON (l.source, l.source_id) = (k.source, k.source_id)
-                            GROUP BY l.song_id)
-            SELECT m.song_id AS id, max(m.at) AS at, bool_or(m.liked) AS liked
-              FROM (SELECT song_id, liked_at AS at, true AS liked FROM likes WHERE user_id = %(user)s
-                    UNION ALL
-                    SELECT i.song_id, i.added_at, false FROM playlists p JOIN playlist_items i ON i.playlist_id = p.id
-                     WHERE p.user_id = %(user)s
-                    UNION ALL
-                    SELECT i.song_id, i.added_at, false FROM playlist_members s JOIN playlist_items i ON i.playlist_id = s.playlist_id
-                     WHERE s.user_id = %(user)s) m
-              LEFT JOIN found f ON f.song_id = m.song_id
-             WHERE m.song_id IN (SELECT song_id FROM listings WHERE {" AND ".join(f"words && %({k})s::text[]" for k in alike)})
-             GROUP BY m.song_id
-             ORDER BY min(f.place) NULLS LAST, max(m.at) DESC
+                            GROUP BY l.song_id),
+              hit AS MATERIALIZED (SELECT DISTINCT song_id FROM listings
+                                    WHERE {" AND ".join(f"words && %({k})s::text[]" for k in alike)}),
+              played AS (SELECT e.song_id, count(*) AS plays, max(e.at) AS at FROM hit JOIN events e USING (song_id)
+                          WHERE e.user_id = %(user)s AND e.type = 'play' AND e.at > now() - make_interval(days => %(days)s)
+                          GROUP BY e.song_id),
+              saved AS (SELECT m.song_id, max(m.at) AS at, bool_or(m.liked) AS liked
+                          FROM (SELECT song_id, liked_at AS at, true AS liked FROM likes WHERE user_id = %(user)s
+                                UNION ALL
+                                SELECT i.song_id, i.added_at, false FROM playlists p JOIN playlist_items i ON i.playlist_id = p.id
+                                 WHERE p.user_id = %(user)s
+                                UNION ALL
+                                SELECT i.song_id, i.added_at, false FROM playlist_members s JOIN playlist_items i ON i.playlist_id = s.playlist_id
+                                 WHERE s.user_id = %(user)s) m
+                         WHERE m.song_id IN (SELECT song_id FROM hit)
+                         GROUP BY m.song_id),
+              mine AS (SELECT song_id, at, liked FROM saved
+                       UNION ALL
+                       SELECT song_id, at, false FROM played
+                        WHERE plays >= %(often)s AND song_id NOT IN (SELECT song_id FROM saved))
+            SELECT m.song_id AS id, m.at, m.liked
+              FROM mine m LEFT JOIN played p USING (song_id) LEFT JOIN found f USING (song_id)
+             ORDER BY coalesce(p.plays, 0) DESC, f.place NULLS LAST, m.at DESC
              LIMIT %(limit)s""",
-        {"user": user_id, "sources": [k[0] for k in keys], "ids": [k[1] for k in keys], "limit": LIBRARY_SONGS, **alike},
+        {"user": user_id, "sources": [k[0] for k in keys], "ids": [k[1] for k in keys], "limit": LIBRARY_SONGS,
+         "days": RECENT_DAYS, "often": PLAYS_THAT_MAKE_IT_YOURS, **alike},
     )).fetchall()
     return [Song(title = s.title, artists = s.artists, duration = s.duration, best = s.best, listings = s.listings,
                  image = s.image, score = 0) for s in await _with_listings(conn, rows)]
