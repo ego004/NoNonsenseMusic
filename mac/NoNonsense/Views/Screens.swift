@@ -288,13 +288,33 @@ struct SearchView: View {
         }
     }
 
-    /// The songs, top to bottom: your own first under In Your Library (#26), then the sources' under Songs (that
-    /// heading only when something stands above it).
-    private var songLines: [SongLine] {
-        var lines: [SongLine] = yours > 0 ? [.heading("In Your Library")] : []
-        lines += results.prefix(yours).map(SongLine.song)
-        if results.count > yours && (yours > 0 || !artists.isEmpty || !albums.isEmpty) { lines.append(.heading("Songs")) }
-        return lines + results.dropFirst(yours).map(SongLine.song)
+    /// How many of your own songs stand above Artists and Albums. They are on screen before the server answers, and the
+    /// shelves it brings must not push them down.
+    static let ownOnTop = 4
+    /// Your first songs, under In Your Library (#26): above the shelves.
+    private var yourLines: [SongLine] {
+        yours > 0 ? [.heading("In Your Library")] + results.prefix(min(yours, Self.ownOnTop)).map(SongLine.song) : []
+    }
+    /// The rest, below the shelves, under Songs (that heading only when something stands above it): more of yours first.
+    private var otherLines: [SongLine] {
+        let top = min(yours, Self.ownOnTop)
+        var lines: [SongLine] = results.count > top && (top > 0 || !artists.isEmpty || !albums.isEmpty) ? [.heading("Songs")] : []
+        lines += results.dropFirst(top).map(SongLine.song)
+        return lines
+    }
+    private var songLines: [SongLine] { yourLines + otherLines }
+
+    @ViewBuilder private func row(_ line: SongLine) -> some View {
+        switch line {
+        case .heading(let text):
+            Text(text).textStyle(.title3, weight: .bold).browseRow(top: 6, bottom: 2, inset: 24)
+        case .song(let track):
+            // a search result plays alone; Autoplay then continues with songs like it, not with the rest of the results
+            SongRow(track: track, queue: [track], index: 0)
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 1, leading: 16, bottom: 1, trailing: 16))
+        }
     }
 
     var body: some View {
@@ -335,6 +355,7 @@ struct SearchView: View {
                         ScrollView { AlbumGrid(albums: albums).padding(.horizontal, 24).padding(.vertical, 12) }
                     } else {
                     List {
+                        ForEach(yourLines) { row($0) }
                         if !artists.isEmpty {
                             ArtistShelf(artists: artists) { filter = .artists }
                                 .browseRow(top: 6, bottom: 8, inset: 24).selfTestFrame("search.artists")
@@ -342,19 +363,7 @@ struct SearchView: View {
                         if !albums.isEmpty {
                             AlbumShelf(albums: albums) { filter = .albums }.browseRow(top: 6, bottom: 8, inset: 24)
                         }
-                        ForEach(songLines) { line in
-                            switch line {
-                            case .heading(let text):
-                                Text(text).textStyle(.title3, weight: .bold).browseRow(top: 6, bottom: 2, inset: 24)
-                            case .song(let track):
-                                // a search result plays alone; Autoplay then continues with songs like it, not with the
-                                // rest of the results
-                                SongRow(track: track, queue: [track], index: 0)
-                                    .listRowSeparator(.hidden)
-                                    .listRowBackground(Color.clear)
-                                    .listRowInsets(EdgeInsets(top: 1, leading: 16, bottom: 1, trailing: 16))
-                            }
-                        }
+                        ForEach(otherLines) { row($0) }
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)

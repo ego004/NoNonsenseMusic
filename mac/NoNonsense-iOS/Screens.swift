@@ -159,6 +159,8 @@ struct SearchScreen: View {
     @State private var query = ""
     @State private var songs: [Track] = []      // yours first (`yours` of them), then the sources'
     @State private var yours = 0
+    /// How many of yours stand above Artists and Albums, the top result among them.
+    private var ownRows: Int { min(yours, 4) }
     @State private var found: SearchResponse?
     @State private var searching = false
     @State private var problem: String?
@@ -190,6 +192,15 @@ struct SearchScreen: View {
                     Section {
                         TopResult(track: top) { remember(); player.play([top], source: "search") }
                             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                    }
+                }
+                // your next few songs, above Artists and Albums: they are here before the server answers, and the shelves
+                // it brings must not push them down
+                if ownRows > 1 {
+                    Section("In Your Library") {
+                        ForEach(songs[1..<ownRows]) { track in
+                            TrackRow(track: track) { remember(); player.play([track], source: "search") }
+                        }
                     }
                 }
                 if let artists = found?.artists, !artists.isEmpty {
@@ -229,9 +240,9 @@ struct SearchScreen: View {
                         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     }
                 }
-                if songs.count > 1 {
+                if songs.count > max(ownRows, 1) {
                     Section("Songs") {
-                        ForEach(songs.dropFirst()) { track in
+                        ForEach(songs.dropFirst(max(ownRows, 1))) { track in
                             TrackRow(track: track) { remember(); player.play([track], source: "search") }
                         }
                     }

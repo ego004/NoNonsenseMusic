@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
@@ -183,7 +184,10 @@ class _Recent extends StatelessWidget {
   }
 }
 
-/// The matches: a grid of one kind for a filter, else the shelves and the songs.
+/// How many of your own songs stand above Artists and Albums: about what shows over a phone's keyboard.
+const ownOnTop = 4;
+
+/// The matches: a grid of one kind for a filter, else your first songs, the shelves and the other songs.
 class _Results extends StatelessWidget {
   final SearchModel model;
   final double side;
@@ -196,6 +200,9 @@ class _Results extends StatelessWidget {
         child: Padding(padding: EdgeInsets.fromLTRB(side, 10, side, 8), child: Text(text, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold))));
     final gridPad = EdgeInsets.fromLTRB(side, 8, side, bottomClearance(context, extra: 20));
     final songs = model.songs, yours = model.yours;
+    // your first few go above Artists and Albums: they are on screen before the server answers, and the shelves it brings
+    // must not push them down. The rest of yours follow the shelves, so an artist you have many songs by stays near
+    final top = math.min(yours, ownOnTop);
     // the song alone: Autoplay brings the related songs, the other results are not queued
     Widget rows(List<Track> songs, {double bottom = 0}) => SliverPadding(
           padding: EdgeInsets.fromLTRB(rowGutter(context), 0, rowGutter(context), bottom),
@@ -209,6 +216,8 @@ class _Results extends StatelessWidget {
       SearchFilter.artists => CustomScrollView(slivers: [SliverPadding(padding: gridPad, sliver: ArtistGrid(artists: model.artists))]),
       SearchFilter.albums => CustomScrollView(slivers: [SliverPadding(padding: gridPad, sliver: AlbumGrid(albums: model.albums))]),
       _ => CustomScrollView(slivers: [
+          // your own songs first, under their own heading (#26)
+          if (top > 0) ...[heading('In Your Library'), rows(songs.sublist(0, top))],
           if (model.artists.isNotEmpty) ...[
             heading('Artists'),
             SliverToBoxAdapter(child: ArtistShelf(artists: model.artists)),
@@ -217,10 +226,8 @@ class _Results extends StatelessWidget {
             heading('Albums'),
             SliverToBoxAdapter(child: AlbumShelf(albums: model.albums)),
           ],
-          // your own songs first, under their own heading (#26); the sources' under Songs
-          if (yours > 0) ...[heading('In Your Library'), rows(songs.sublist(0, yours))],
-          if (songs.length > yours && (yours > 0 || model.artists.isNotEmpty || model.albums.isNotEmpty)) heading('Songs'),
-          rows(songs.sublist(yours), bottom: bottomClearance(context, extra: 20)), // the last row clear of the player bar
+          if (songs.length > top && (top > 0 || model.artists.isNotEmpty || model.albums.isNotEmpty)) heading('Songs'),
+          rows(songs.sublist(top), bottom: bottomClearance(context, extra: 20)), // the last row clear of the player bar
         ]),
     };
   }

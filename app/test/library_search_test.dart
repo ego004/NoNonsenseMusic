@@ -196,6 +196,36 @@ void main() {
       await close(tester);
     });
 
+    testWidgets('Search: your first four stay where they are when artists and albums arrive', (tester) async {
+      final library = await open(tester, const Scaffold(body: SearchScreen()), server: false);
+      tester.view.physicalSize = const Size(1280, 2400); // every row built
+      library.liked = [for (var i = 1; i <= 6; i++) LibrarySong('s$i', track('s$i', 'Kesariya $i', ['Arijit Singh']))];
+      final answer = Completer<http.Response>();
+      Api.client = MockClient((r) => r.url.path == '/search' ? answer.future : Future.error(http.ClientException('no server')));
+      await tester.enterText(find.byType(TextField), 'kes');
+      await tester.pump(const Duration(milliseconds: 400));
+      double top(String text) => tester.getTopLeft(find.text(text).last).dy;
+      final before = [for (var i = 1; i <= 4; i++) top('Kesariya $i')];
+      answer.complete(http.Response(
+          jsonEncode({
+            'query': 'kes',
+            'sources': [],
+            'songs': [for (final s in library.liked) songJson(s.track, yours: true)],
+            'artists': [{'name': 'Kes', 'image': null, 'listings': [{'source': 'ytmusic', 'id': 'a', 'name': 'Kes'}],
+                'best': {'source': 'ytmusic', 'id': 'a', 'name': 'Kes'}}],
+            'albums': [{'title': 'Kesari', 'best': {'source': 'ytmusic', 'id': 'b', 'title': 'Kesari', 'artists': ['Someone']},
+                'listings': [{'source': 'ytmusic', 'id': 'b', 'title': 'Kesari', 'artists': ['Someone']}]}],
+          }),
+          200,
+          headers: {'content-type': 'application/json'}));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect([for (var i = 1; i <= 4; i++) top('Kesariya $i')], before, reason: 'on screen already: not moved');
+      final order = ['In Your Library', 'Kesariya 4', 'Artists', 'Albums', 'Kesariya 5', 'Kesariya 6'].map(top).toList();
+      expect(order, [...order]..sort(), reason: 'four of yours, the shelves, then the rest');
+      await close(tester);
+    });
+
     testWidgets("Search with no server: your songs that match, and a line saying why only those", (tester) async {
       await open(tester, const Scaffold(body: SearchScreen(initial: 'kesriya')), server: false);
       await tester.pump(const Duration(seconds: 1));
