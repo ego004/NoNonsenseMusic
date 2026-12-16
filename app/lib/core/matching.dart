@@ -8,6 +8,9 @@ import 'models.dart';
 /// TYPO_MIN_LENGTH and TYPO_SIMILARITY, #25). Shorter words must be as typed.
 const typoMinLength = 4, typoSimilarity = 85;
 
+/// The word being typed also matches a longer word it starts, from this many letters (the server's PREFIX_MIN_LENGTH).
+const prefixMinLength = 2;
+
 /// [text] as the server compares it: lower case, letters without their marks, anything else that is not a letter or a
 /// digit a space, single spaces.
 ///
@@ -41,15 +44,28 @@ bool found(String word, Set<String> have) =>
     have.contains(word) || (word.runes.length >= typoMinLength && have.any((other) => _alike(word, other)));
 
 /// The songs among [mine] that a search for [query] finds as yours, each once, in the order given: those with a copy
-/// that holds every typed word as [found] takes it (the server's library.matching_songs).
+/// that holds every typed word as [found] takes it, the last word also as the start of one, as it may be half typed
+/// (the server's library.matching_songs).
 List<Track> matchingSongs(String query, Iterable<Track> mine) {
-  final words = normalise(query).split(' ').where((w) => w.isNotEmpty).toSet();
+  final typed = normalise(query).split(' ').where((w) => w.isNotEmpty).toList();
   final songs = <Track>[];
+  if (typed.isEmpty) return songs;
+  final held = mine.toList();
+  final copies = [for (final song in held) [for (final l in song.listings) _wordsOfCopy(l)]]; // fills _known first
+  // for each typed word the words that would do, found once among all known ones, not again for every song
+  final wanted = [
+    for (final word in typed.toSet())
+      <String>{
+        word,
+        if (word.runes.length >= typoMinLength) ..._known.where((other) => _alike(word, other)),
+        if (word == typed.last && word.length >= prefixMinLength) ..._known.where((other) => other.startsWith(word)),
+      }
+  ];
   final listed = <String>{}; // the copies of the songs found: a song in both Downloads and Liked Songs is listed once
-  if (words.isEmpty) return songs;
-  for (final song in mine) {
+  for (var i = 0; i < held.length; i++) {
+    final song = held[i];
     if (song.listings.any((l) => listed.contains(l.key))) continue;
-    if (song.listings.any((l) => words.every((w) => found(w, _copyWords[l] ??= wordsOf([l.title, ...l.artists]))))) {
+    if (copies[i].any((have) => wanted.every((would) => have.any(would.contains)))) {
       songs.add(song);
       listed.addAll(song.listings.map((l) => l.key));
     }
@@ -57,8 +73,17 @@ List<Track> matchingSongs(String query, Iterable<Track> mine) {
   return songs;
 }
 
-/// Each copy's words, worked out once per copy: a search without the server reads every song you have.
+/// Each copy's words, worked out once per copy, and every word among them: Search matches as you type.
 final _copyWords = Expando<Set<String>>();
+final _known = <String>{};
+
+Set<String> _wordsOfCopy(Listing copy) {
+  final known = _copyWords[copy];
+  if (known != null) return known;
+  final made = wordsOf([copy.title, ...copy.artists]);
+  _known.addAll(made);
+  return _copyWords[copy] = made;
+}
 
 /// rapidfuzz's ratio of two words is at least [typoSimilarity]: 200 times their longest common subsequence over both
 /// lengths, in whole numbers (the server's floats agree, 85.0 included).

@@ -154,7 +154,11 @@ private struct PlaylistTile: View {
 /// A song plays on its own, then Autoplay (as on the Mac).
 struct SearchScreen: View {
     @Environment(Player.self) private var player
+    @Environment(LibraryStore.self) private var library
+    @Environment(DownloadStore.self) private var downloads
     @State private var query = ""
+    @State private var songs: [Track] = []      // yours first (`yours` of them), then the sources'
+    @State private var yours = 0
     @State private var found: SearchResponse?
     @State private var searching = false
     @State private var problem: String?
@@ -162,7 +166,6 @@ struct SearchScreen: View {
     @AppStorage("recentSearches") private var recentText = ""
 
     private var recent: [String] { recentText.split(separator: "\n").map(String.init) }
-    private var songs: [Track] { found?.songs.map(Track.init) ?? [] }
 
     var body: some View {
         List {
@@ -235,7 +238,7 @@ struct SearchScreen: View {
                 }
             }
         }
-        .overlay { if searching && found == nil { ProgressView() } }
+        .overlay { if searching && songs.isEmpty && found == nil { ProgressView() } }
         .navigationTitle("Search")
         .navigationDestination(for: ArtistRef.self) { ArtistScreen(ref: $0) }
         .navigationDestination(for: AlbumRef.self) { AlbumScreen(ref: $0) }
@@ -251,8 +254,11 @@ struct SearchScreen: View {
         .onSubmit(of: .search) { remember() }
         .task(id: query) {
             let typed = query.trimmingCharacters(in: .whitespaces)
-            guard !typed.isEmpty else { found = nil; problem = nil; return }
-            try? await Task.sleep(for: .milliseconds(350))                    // the rest of the word first
+            guard !typed.isEmpty else { found = nil; problem = nil; songs = []; yours = 0; return }
+            // your songs that match, at once; what the server answered last stays under them until it answers again
+            let own = Array(Matching.songs(matching: typed, in: Array(songs.prefix(yours)) + library.held(downloads)).prefix(20))
+            (songs, yours) = Matching.under(own, answer: Array(songs.dropFirst(yours)), yours: 0)
+            try? await Task.sleep(for: .milliseconds(250))                    // the rest of the word first
             guard !Task.isCancelled else { return }
             searching = true
             defer { searching = false }
@@ -260,7 +266,9 @@ struct SearchScreen: View {
                 let answer = try await API.search(typed)
                 guard !Task.isCancelled else { return }
                 found = answer
-                problem = answer.songs.isEmpty && (answer.artists ?? []).isEmpty ? "Nothing found for “\(typed)”." : nil
+                (songs, yours) = Matching.under(own, answer: answer.songs.map(Track.init),
+                                                yours: answer.songs.prefix { $0.inLibrary == true }.count)
+                problem = songs.isEmpty && (answer.artists ?? []).isEmpty ? "Nothing found for “\(typed)”." : nil
             } catch {
                 if !Task.isCancelled { problem = "Couldn't search. Check your connection or the server in Settings." }
             }

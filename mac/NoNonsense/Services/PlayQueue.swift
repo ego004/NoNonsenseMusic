@@ -192,6 +192,34 @@ struct PlayQueue {
         handEdited()
     }
 
+    // MARK: - kept between launches (16 Dec)
+
+    /// The queue as written to disk: each song with its copies, its place in your order, and how it got there.
+    nonisolated struct Saved: Codable, Sendable {
+        struct Song: Codable, Sendable {
+            let best: Listing, listings: [Listing], image: String?
+            let n: Double, key: String, queued: Bool, atEnd: Bool, autoplay: Bool
+        }
+        let songs: [Song], index: Int, shuffled: Bool, source: String?, origin: String?
+    }
+
+    var saved: Saved {
+        Saved(songs: entries.map { e in
+            Saved.Song(best: e.track.best, listings: e.track.listings, image: e.track.image?.absoluteString,
+                       n: e.n, key: e.key, queued: e.queued, atEnd: e.atEnd, autoplay: e.autoplay)
+        }, index: index, shuffled: isShuffled, source: source, origin: origin)
+    }
+
+    /// The queue as it was, each song playing the same copy. Repeat is a setting of its own, so it stays.
+    mutating func restore(_ saved: Saved) {
+        entries = saved.songs.map { s in
+            Entry(track: Track(best: s.best, listings: s.listings, image: s.image, choosingVersion: false),
+                  n: s.n, key: s.key, queued: s.queued, atEnd: s.atEnd, autoplay: s.autoplay)
+        }
+        index = entries.indices.contains(saved.index) ? saved.index : 0
+        (isShuffled, source, origin) = (saved.shuffled, saved.source, saved.origin)
+    }
+
     /// After a change by hand the queue is yours: the playlist it came from no longer reorders it (a sync would
     /// undo the change), and with shuffle off your order becomes the play order, so turning shuffle on and off
     /// again comes back to it.

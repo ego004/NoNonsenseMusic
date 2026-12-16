@@ -87,6 +87,29 @@ class SearchResult {
 
   bool get isEmpty => songs.isEmpty && artists.isEmpty && albums.isEmpty;
 
+  /// This answer under [mine], your songs already on screen, which stay where they are: a row never moves from under a
+  /// tap. A row of [mine] the answer holds too is shown as the answer has it (it may know more copies); then come the
+  /// answer's other songs of yours, then the rest.
+  SearchResult under(List<Track> mine) {
+    final answered = <String, Track>{for (final song in songs) for (final l in song.listings) l.key: song};
+    final shown = <Track>[], taken = <String>{};
+    bool add(Track song) {
+      if (song.listings.any((l) => taken.contains(l.key))) return false;
+      taken.addAll(song.listings.map((l) => l.key));
+      shown.add(song);
+      return true;
+    }
+
+    for (final song in mine) {
+      add(song.listings.map((l) => answered[l.key]).whereType<Track>().firstOrNull ?? song);
+    }
+    var own = shown.length;
+    for (var i = 0; i < songs.length; i++) {
+      if (add(songs[i]) && i < yours) own++;
+    }
+    return SearchResult(songs: shown, artists: artists, albums: albums, sources: sources, yours: own);
+  }
+
   /// Sources whose results are missing because they did not answer, by name, for the line above the results.
   List<String> get unavailable => [for (final s in sources) if (!s.healthy) Listing.nameOfSource(s.source)];
 

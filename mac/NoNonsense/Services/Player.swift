@@ -245,6 +245,7 @@ final class Player {
         Prefetcher.shared.queueChanged(next, playing: playingListing)
         refillIfNeeded()
         queueNext()
+        keepPlace()                                               // an edit to the queue, paused too
     }
 
     // MARK: - autoplay
@@ -315,7 +316,13 @@ final class Player {
         // (isPlaying on, no sound). Play means: try this song again, from its first copy
         if !isPlaying, player.currentItem?.status == .failed { startCurrent(); return }
         // the same when the server gave it no address (nothing loaded): play() on no item did nothing
-        if !isPlaying, !resolving, player.currentItem == nil { startCurrent(); return }
+        // and for the song brought back from the last launch, which starts where you left it
+        if !isPlaying, !resolving, player.currentItem == nil {
+            let from = restoredAt
+            startCurrent()
+            if let from { resumeAt = from; position = from }
+            return
+        }
         if isPlaying { endFade() }                                  // a pause mid-crossfade: the song going out stops
         isPlaying ? player.pause() : player.play()
         isPlaying.toggle()
@@ -403,6 +410,7 @@ final class Player {
     /// Where the song is right now, read from the audio player itself: `position` changes only on events (play,
     /// pause, seek, a stall), so it is the time of the last event. Not observed: read it when you need it.
     var livePosition: Double {
+        guard player.currentItem != nil else { return position }   // nothing loaded: the place kept from last time
         let now = player.currentTime().seconds
         return now.isFinite ? now : position
     }
@@ -414,6 +422,7 @@ final class Player {
 
     func seek(to seconds: Double) {
         if let jam, !jamApplying { jam.seek(to: seconds); return }
+        if restoredAt != nil { restoredAt = seconds }              // not loaded yet: play starts here
         position = seconds
         seeks += 1
         endFade()
@@ -539,6 +548,8 @@ final class Player {
         position = 0
         showNowPlaying = false
         errorMessage = nil
+        restoredAt = nil
+        forgetPlace()                                             // the next account does not get this one's queue
         Prefetcher.shared.queueChanged([])
         publish()
     }
@@ -580,6 +591,7 @@ final class Player {
         endFade()
         cancelFadePlan()
         cancelEndPlan()
+        restoredAt = nil
         position = 0
         playingQuality = nil
         audioLength = nil                                         // the listed length, until this copy says its own
@@ -1261,6 +1273,7 @@ final class Player {
     // MARK: - taste data (events)
 
     private func reportSkipIfNeeded() {
+        guard restoredAt == nil else { return }                    // brought back and never played: not skipped
         let now = livePosition
         guard let track = current, now > 0 || isPlaying else { return }
         // finishing is reported by itemEnded; leaving any earlier is a skip, and WHEN matters
@@ -1300,6 +1313,79 @@ final class Player {
         center.nowPlayingInfo = info
         center.playbackState = isPlaying ? .playing : .paused
         presence.update(track, isPlaying: isPlaying, position: livePosition, playlist: playingFrom)
+        keepPlace()
+        tickPlace()
+    }
+
+    // MARK: - where you left off (16 Dec)
+
+    /// A queue brought back from the last launch and not loaded yet: the second its song starts at when you press play.
+    @ObservationIgnored private var restoredAt: Double?
+    /// false in self-tests, which play their own queues and must not bring back an earlier run's.
+    @ObservationIgnored var keepsPlace = true
+    @ObservationIgnored private var keptQueue: [String] = []
+    @ObservationIgnored private var placeTicker: Task<Void, Never>?
+    @ObservationIgnored private var placeTurn: Task<Void, Never>?
+
+    private nonisolated struct Place: Codable, Sendable { let server: String; let queue: PlayQueue.Saved }
+    private static let placeFile = TokenStore.appFolder.appending(path: "queue.json")
+    private static let spotKey = "resume"                          // the song and the second, written often and small
+
+    /// The queue, song and second, as they are now. Not in a jam: that queue is the room's.
+    private func keepPlace() {
+        guard keepsPlace, jam == nil, let track = current else { return }
+        UserDefaults.standard.set(["song": track.id, "at": restoredAt ?? livePosition], forKey: Self.spotKey)
+        let stamp = order.entries.map(\.key) + ["\(order.index)", "\(order.isShuffled)"]
+        guard stamp != keptQueue else { return }                   // the file only when the queue changed
+        keptQueue = stamp
+        let place = Place(server: API.baseURL.absoluteString, queue: order.saved)
+        writePlace { try? JSONEncoder().encode(place).write(to: $0, options: .atomic) }
+    }
+
+    /// While a song plays, its place every 10 s; paused, nothing wakes.
+    private func tickPlace() {
+        placeTicker?.cancel()
+        placeTicker = nil
+        guard isPlaying else { return }
+        placeTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                if !Task.isCancelled { self?.keepPlace() }
+            }
+        }
+    }
+
+    /// File changes one at a time and in order, off the main thread: a late write must not undo a sign-out's delete.
+    private func writePlace(_ work: @escaping @Sendable (URL) -> Void) {
+        let previous = placeTurn, file = Self.placeFile
+        placeTurn = Task.detached(priority: .utility) {
+            await previous?.value
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            work(file)
+        }
+    }
+
+    private func forgetPlace() {
+        guard keepsPlace else { return }
+        keptQueue = []
+        UserDefaults.standard.removeObject(forKey: Self.spotKey)
+        writePlace { try? FileManager.default.removeItem(at: $0) }
+    }
+
+    /// At launch: the queue, song and second you left, paused. Nothing is fetched until you press play.
+    func restorePlace() async {
+        guard keepsPlace, current == nil, jam == nil else { return }
+        let file = Self.placeFile
+        let place = await Task.detached(priority: .userInitiated) {
+            (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Place.self, from: $0) }
+        }.value
+        guard let place, place.server == API.baseURL.absoluteString, current == nil, jam == nil,
+              !place.queue.songs.isEmpty else { return }
+        order.restore(place.queue)
+        let spot = UserDefaults.standard.dictionary(forKey: Self.spotKey)
+        let at = spot?["song"] as? String == current?.id ? spot?["at"] as? Double ?? 0 : 0
+        restoredAt = at
+        position = at
     }
 
     private func loadArtwork(_ track: Track) {

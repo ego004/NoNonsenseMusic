@@ -254,10 +254,14 @@ struct RootView: View {
             JamSession.shared.player = player
             JamSession.shared.onNotice = { [library] in library.notify($0, symbol: "person.2.wave.2") }
             JamSession.shared.me = account.user?.id
+            // what you left, from this Mac's own files: on screen before the server is asked
+            await library.restoreSaved()
+            await player.restorePlace()
             await server.ensureRunning()     // starts the backend if nothing answers (Services/ServerLauncher.swift)
             await Connectivity.shared.checkServer()
-            await JamSession.shared.resume()                 // back in the jam this Mac was in when the app last ran
+            async let jam: Void = JamSession.shared.resume()  // back in the jam this Mac was in when the app last ran
             await library.refresh()
+            await jam
         }
         // Settings › Lyrics › when a song starts: this song's lyrics, and the next one's, so Lyrics opens ready.
         // Each song is asked for once (LyricsStore); the id also changes when Up Next is reordered

@@ -110,7 +110,10 @@ enum API {
     }
 
     static func liked() async throws -> [LibrarySong] { try await get(baseURL.appending(path: "liked")) }
-    static func recent() async throws -> [LibrarySong] { try await get(baseURL.appending(path: "recent")) }
+    /// 200 songs, the most the server gives (its default is 50: a day or two of listening).
+    static func recent(limit: Int = 200) async throws -> [LibrarySong] {
+        try await get(baseURL.appending(path: "recent").appending(queryItems: [URLQueryItem(name: "limit", value: "\(limit)")]))
+    }
 
     /// True only for a 200 within 3 s: any answer at all used to count (another program on the port answering 404
     /// read as "the server is running"), and a server that hung was waited on for URLSession's default 60 s.
@@ -421,10 +424,29 @@ enum API {
         var request = request
         let sent = token
         if let sent { request.setValue("Bearer \(sent)", forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await routed(request, on: session)
         Connectivity.shared.serverAnswered()                      // it answered, whatever it said
         if (response as? HTTPURLResponse)?.statusCode == 401, let sent, sent == token { onSignedOut?() }
         return (data, response)
+    }
+
+    /// The request by the faster address when the server has one (FastRoute), by the permanent one when that fails.
+    /// Requests are built on the permanent address (`baseURL`), so share links and Settings never show the other.
+    private static func routed(_ request: URLRequest, on session: URLSession) async throws -> (Data, URLResponse) {
+        let base = baseURL
+        guard let url = request.url, let fast = await FastRoute.shared.current(for: base),
+              let quick = FastRoute.swap(url, from: base, to: fast) else { return try await session.data(for: request) }
+        var copy = request
+        copy.url = quick
+        do {
+            let (data, response) = try await session.data(for: copy)
+            guard FastRoute.tunnelGone(response) else { return (data, response) }
+            await FastRoute.shared.drop(fast)
+        } catch let error as URLError where error.code != .cancelled {
+            await FastRoute.shared.drop(fast)
+            guard FastRoute.safeToRepeat(request, after: error) else { throw error }
+        }
+        return try await session.data(for: request)
     }
 
     static func get<T: Decodable & Sendable>(_ url: URL) async throws -> T {

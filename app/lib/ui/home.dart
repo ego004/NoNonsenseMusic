@@ -115,7 +115,7 @@ class Home extends StatelessWidget {
                 itemCount: recent.length,
                 itemBuilder: (_, i) => _CoverTile(
                   track: recent[i],
-                  onPlay: () => s.player.play(lib.recent.map((x) => x.track).toList(), startAt: i),
+                  onPlay: () => s.player.play(lib.recentQueue, startAt: i),
                 ),
               ),
               const SizedBox(height: 32),
@@ -133,10 +133,7 @@ class Home extends StatelessWidget {
                   separatorBuilder: (_, _) => SizedBox(width: phone ? 12 : 20),
                   itemBuilder: (_, i) => _CoverTile(
                     track: recent[i],
-                    onPlay: () => s.player.play(
-                      lib.recent.map((x) => x.track).toList(),
-                      startAt: i,
-                    ),
+                    onPlay: () => s.player.play(lib.recentQueue, startAt: i),
                   ),
                 ),
               ),

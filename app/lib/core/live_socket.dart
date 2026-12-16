@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 
 import 'api.dart';
+import 'fast_route.dart';
 
 /// One open connection to the server: text messages in and out.
 abstract class SocketLink {
@@ -117,8 +118,8 @@ class LiveSocket {
   }
 
   /// The WebSocket address for [path] on the server: ws:// for http, wss:// for https.
-  static Uri urlFor(String path, Map<String, String> query) {
-    final base = Uri.parse(Api.base);
+  static Uri urlFor(String path, Map<String, String> query, {Uri? via}) {
+    final base = via ?? Uri.parse(Api.base);
     return base.replace(
       scheme: base.scheme == 'https' ? 'wss' : 'ws',
       pathSegments: [...base.pathSegments.where((s) => s.isNotEmpty), ...path.split('/')],
@@ -162,7 +163,10 @@ class LiveSocket {
     if (me != _run) return false;
     final SocketLink link;
     try {
-      link = await _connect(urlFor(path, {...query, 'ticket': ticket}));
+      // by the faster address when there is one: the ticket was just asked for the same way
+      final client = Api.client;
+      final fast = client is RoutedClient ? client.route.current(Uri.parse(Api.base)) : null;
+      link = await _connect(urlFor(path, {...query, 'ticket': ticket}, via: fast));
     } catch (_) {
       return false;
     }

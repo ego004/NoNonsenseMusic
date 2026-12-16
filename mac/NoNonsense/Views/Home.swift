@@ -60,7 +60,7 @@ struct HomeView: View {
                 }
                 if showJumpBackIn, !library.recent.isEmpty {
                     section("Jump Back In", seeAll: .section(.recent)) {
-                        RecentShelf(tracks: Array(library.recent.prefix(20)), side: cardSize) { player.play(library.recent, startAt: $0) }
+                        RecentShelf(tracks: Array(library.recent.prefix(20)), side: cardSize) { player.play(library.recentQueue, startAt: $0) }
                     }
                     .padding(.bottom, 32)
                     .appear(appeared, order: 1, reduceMotion: reduceMotion)

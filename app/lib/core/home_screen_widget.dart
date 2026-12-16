@@ -162,7 +162,7 @@ class HomeScreenWidget {
   }
 
   void _resume() {
-    final recent = library.recent.map((s) => s.track).toList();
+    final recent = library.recentQueue;
     if (recent.isNotEmpty) player.play(recent);
   }
 

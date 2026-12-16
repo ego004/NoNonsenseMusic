@@ -63,9 +63,11 @@ Future<void> main() async {
     return AppExitResponse.exit;
   });
   player.currentId.addListener(() => accent.follow(player.current?.image));
+  await player.restorePlace(); // the queue, song and second you left, paused
   final library = Library()
     ..playlistChanged = player.playlistChanged
     ..problem = player.say;
+  await library.restoreSaved(); // on screen before the server is asked
   await Presence.shared.load(); // The Discord status is off by default; it follows the player from here.
   Presence.shared.follow(player, library);
   // A session that ends stops the music and empties the library: nothing of one account shows to the next.

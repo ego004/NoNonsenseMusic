@@ -1,6 +1,7 @@
 // #26: a search lists the songs you have that match first. The server's word rule as this app has it (the outputs below
 // are the server's: backend services/matching.py, 18 Oct), the server's marking read, and a search without the server
 // finding your songs on the Search page and in the command bar.
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:http/testing.dart';
 import 'package:nononsense/core/api.dart';
 import 'package:nononsense/core/auth.dart';
 import 'package:nononsense/core/catalog.dart';
+import 'package:nononsense/core/download_store.dart';
 import 'package:nononsense/core/library.dart';
 import 'package:nononsense/core/lyrics.dart';
 import 'package:nononsense/core/matching.dart';
@@ -89,6 +91,44 @@ void main() {
       expect(matchingSongs('h', mine), isEmpty);
       expect(matchingSongs('!!!', mine), isEmpty, reason: 'no words: nothing');
     });
+  });
+
+  test('the word you are still typing matches its start, as the server has it (17 Dec)', () {
+    final mine = [track('k', 'Kesariya', ['Arijit Singh'])];
+    List<String> hit(String q) => [for (final t in matchingSongs(q, mine)) t.title];
+    expect([hit('kes'), hit('arij'), hit('singh kes')], [['Kesariya'], ['Kesariya'], ['Kesariya']]);
+    expect([hit('kes singh'), hit('k')], [<String>[], <String>[]], reason: 'only the last word, and two letters at least');
+  });
+
+  testWidgets('your songs are on screen as you type, and the answer goes under them without moving them', (tester) async {
+    final kesariya = track('k', 'Kesariya', ['Arijit Singh']), another = track('a', 'Kesar', ['Someone']);
+    final theirs = track('t', 'Kesar Lofi', ['Someone']);
+    final answers = <Completer<SearchResult>>[];
+    final m = SearchModel(ask: (q, f) => (answers..add(Completer())).last.future, onSongs: (_) {}, held: () => [kesariya]);
+    m.typed('kesa');
+    expect(m.songs, [kesariya], reason: 'at once: no pause, no server');
+    expect(m.yours, 1);
+    await tester.pump(const Duration(seconds: 1));
+    // the server ranks its own first: the row already on screen stays first all the same
+    answers.last.complete(SearchResult(songs: [another, kesariya, theirs], yours: 2));
+    await tester.pump();
+    expect(m.songs, [kesariya, another, theirs]);
+    expect(m.yours, 2);
+    // another letter: what still matches stays where it is, yours too, even one this device does not hold
+    m.typed('kesar');
+    expect(m.songs, [kesariya, another, theirs]);
+    expect(m.yours, 2);
+    m.typed('kesar zz');
+    expect(m.songs, [theirs], reason: 'none of yours match: the sources\' rows stay until the next answer');
+    expect(m.yours, 0);
+    m.dispose();
+  });
+
+  test('a search without the server, and as you type, looks at what you played lately first', () {
+    final library = Library()
+      ..liked = [LibrarySong('l', track('l', 'Liked One', ['A']))]
+      ..recent = [LibrarySong('r', track('r', 'Recent One', ['A']))];
+    expect(library.held(DownloadStore.shared).map((t) => t.title), ['Recent One', 'Liked One']);
   });
 
   test("the server's own songs come first, marked: their number is read", () {

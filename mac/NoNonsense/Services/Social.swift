@@ -77,9 +77,13 @@ extension API {
         return reply.ticket
     }
 
-    /// The server's address for a WebSocket: ws:// for http, wss:// for https.
-    static func socketURL(_ path: String, query: [URLQueryItem]) -> URL? {
-        guard var parts = URLComponents(url: baseURL.appending(path: path), resolvingAgainstBaseURL: false) else { return nil }
+    /// The server's address for a WebSocket: ws:// for http, wss:// for https. By the faster address when there is
+    /// one: the socket's ticket was just asked for the same way, so a dead address has been dropped by then.
+    static func socketURL(_ path: String, query: [URLQueryItem]) async -> URL? {
+        let base = baseURL
+        var url = base.appending(path: path)
+        if let fast = await FastRoute.shared.current(for: base), let quick = FastRoute.swap(url, from: base, to: fast) { url = quick }
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         parts.scheme = parts.scheme == "https" ? "wss" : "ws"
         parts.queryItems = query
         return parts.url
@@ -186,7 +190,7 @@ final class Social {
     /// One connection, until it drops. True when it connected (the next retry is then quick).
     private func connectOnce() async -> Bool {
         guard let ticket = try? await API.socketTicket(),
-              let url = API.socketURL("ws/notifications", query: [URLQueryItem(name: "ticket", value: ticket)]) else { return false }
+              let url = await API.socketURL("ws/notifications", query: [URLQueryItem(name: "ticket", value: ticket)]) else { return false }
         let task = URLSession.shared.webSocketTask(with: url)
         socket = task
         task.resume()

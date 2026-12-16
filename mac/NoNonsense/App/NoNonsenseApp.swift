@@ -31,6 +31,8 @@ struct NoNonsenseApp: App {
         let player = Player(library: library, presence: presence, downloads: downloads)
         _player = State(initialValue: player)
         #if DEBUG
+        library.keeps = !SelfTest.isRunning                           // nor brings back an earlier run's library or queue
+        player.keepsPlace = !SelfTest.isRunning
         let account = Account(persistent: !SelfTest.isRunning)        // a self-test never reads or replaces your token
         #else
         let account = Account()

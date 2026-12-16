@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show File, FileSystemException, Platform;
 import 'dart:math' as math;
 
@@ -18,6 +19,7 @@ import 'jam.dart';
 import 'models.dart';
 import 'mp4_defrag.dart';
 import 'play_queue.dart';
+import 'saved.dart';
 import 'youtube.dart';
 
 /// Playback: the queue (PlayQueue) plus the audio, the events the server records (play, skip, finish), copies that
@@ -142,7 +144,7 @@ class Player extends ChangeNotifier implements JamPlayer {
   }
 
   @override
-  double get position => _audio.position.inMilliseconds / 1000;
+  double get position => _restoredAt ?? _audio.position.inMilliseconds / 1000;
   /// The playing copy's length: its audio's, but never past its listed length + 1 s. Apple's player reports YouTube's
   /// AAC files at about twice their length (Blinding Lights, 3:20, showed 6:42 left); the listing's length is the
   /// song's.
@@ -277,6 +279,12 @@ class Player extends ChangeNotifier implements JamPlayer {
   void togglePlayPause() {
     if (jam != null) return jam!.setPlaying(!isPlaying); // what the button shows, as on the Mac (docs/jam.md)
     if (current == null) return;
+    final from = _restoredAt;
+    if (from != null) {
+      _resumeAt = from; // brought back from the last launch: loaded now, from where you left it
+      _start();
+      return;
+    }
     _audio.playing ? _pause() : _play();
   }
 
@@ -286,10 +294,16 @@ class Player extends ChangeNotifier implements JamPlayer {
   }
 
   void _seekLocal(double seconds) {
+    if (_restoredAt != null) {
+      _restoredAt = seconds; // not loaded yet: play starts here
+      notifyListeners();
+      return;
+    }
     _heard.reset();
     _heardFrom = seconds;
     _audio.seek(Duration(milliseconds: (seconds * 1000).round()));
     notifyListeners(); // the line and the lyrics follow at once
+    unawaited(_keepSpot(seconds)); // the player may still say the old place
   }
 
   Future<void> seekBy(double seconds) async {
@@ -394,6 +408,8 @@ class Player extends ChangeNotifier implements JamPlayer {
     _fetches.keep({});
     _messageTimer?.cancel();
     _resumeAt = null;
+    _restoredAt = null;
+    _forgetPlace(); // the next account does not get this one's queue
     _set(() {
       isPlaying = false;
       isBuffering = false;
@@ -401,6 +417,83 @@ class Player extends ChangeNotifier implements JamPlayer {
       message = null;
     });
     await _audio.stop();
+  }
+
+  // MARK: where you left off (16 Dec)
+
+  double? _restoredAt; // a queue brought back and not loaded yet: the second its song starts at when you press play
+  bool _keeps = false; // from restorePlace on: a player nobody asked to restore (a test's) keeps nothing
+  String _keptQueue = '';
+  String _keptSpot = '';
+  Timer? _placeTimer; // only while a song plays
+  static const _spotKey = 'resume';
+
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    _keepPlace();
+  }
+
+  /// The queue (written when it changes), and the song and second. Not in a jam: that queue is the room's.
+  void _keepPlace() {
+    if (!_keeps || jam != null || current == null) return;
+    unawaited(_keepSpot(_restoredAt ?? (_loading ? _resumeAt ?? 0 : position)));
+    final stamp = '${queue.entries.map((e) => e.key).join(',')}|${queue.index}|${queue.isShuffled}|${queue.repeat.name}';
+    if (stamp != _keptQueue) {
+      _keptQueue = stamp;
+      unawaited(Saved.write('queue', {'server': Api.base, ...queue.toJson()}));
+    }
+    if (isPlaying) {
+      _placeTimer ??= Timer.periodic(const Duration(seconds: 10), (_) => unawaited(_keepSpot(position)));
+    } else {
+      _placeTimer?.cancel();
+      _placeTimer = null;
+    }
+  }
+
+  Future<void> _keepSpot(double at) async {
+    final t = current;
+    if (!_keeps || jam != null || t == null) return;
+    final spot = jsonEncode({'song': t.id, 'at': at.floor()});
+    if (spot == _keptSpot) return; // on Windows every write rewrites the whole settings file
+    _keptSpot = spot;
+    try {
+      await (await SharedPreferences.getInstance()).setString(_spotKey, spot);
+    } catch (_) {}
+  }
+
+  void _forgetPlace() {
+    _keptQueue = '';
+    _keptSpot = '';
+    _placeTimer?.cancel();
+    _placeTimer = null;
+    unawaited(Saved.delete('queue'));
+    unawaited(SharedPreferences.getInstance().then((p) => p.remove(_spotKey)).catchError((_) => false));
+  }
+
+  /// At launch: the queue, song and second you left, paused. Nothing is fetched until you press play. From here on
+  /// they are kept as they change.
+  Future<void> restorePlace() async {
+    _keeps = true;
+    final mine = _loads;
+    final j = await Saved.read('queue');
+    Map<String, dynamic> spot = const {};
+    try {
+      spot = jsonDecode((await SharedPreferences.getInstance()).getString(_spotKey) ?? '{}') as Map<String, dynamic>;
+    } catch (_) {}
+    // something played, or you signed out, while the files were read
+    if (j == null || mine != _loads || current != null || jam != null || j['server'] != Api.base) return;
+    try {
+      queue.restore(j);
+    } catch (_) {
+      return;
+    }
+    final t = current;
+    if (t == null) return;
+    _copy = 0;
+    _restoredAt = spot['song'] == t.id ? (spot['at'] as num).toDouble() : 0;
+    currentId.value = t.id;
+    notifyListeners();
   }
 
   // MARK: jam (JamSession)
@@ -485,6 +578,7 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// copy is chosen in the middle of a song; a second or less, or the last two, start the copy from its beginning.
   Future<void> _load(Listing l, {bool fresh = false, bool start = true, double? resumeAt}) async {
     final mine = ++_loads;
+    _restoredAt = null;
     _loading = true;
     _ready = false;
     try {
@@ -753,6 +847,8 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   /// Lets the audio go before the window closes (main.dart), while the engine can still hear the native player go.
   Future<void> release() async {
+    _placeTimer?.cancel();
+    await _keepSpot(position);
     _saveVolumeTimer?.cancel();
     await _saveVolume();
     await _audio.dispose();
@@ -760,6 +856,7 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   @override
   void dispose() {
+    _placeTimer?.cancel();
     _saveVolumeTimer?.cancel();
     for (final s in _subs) {
       s.cancel();

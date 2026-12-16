@@ -223,7 +223,7 @@ private struct ResumeCard: View {
         #if DEBUG
         let _ = SelfTest.drew("home.resume", track.title)
         #endif
-        let play = { player.play(library.recent, startAt: 0) }
+        let play = { player.play(library.recentQueue, startAt: 0) }
         HStack(spacing: 0) {
             Button(action: play) { ArtworkView(url: track.image, size: 84, radius: 10) }
                 .buttonStyle(.quiet(highlight: false))

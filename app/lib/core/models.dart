@@ -213,6 +213,10 @@ class LibrarySong {
   final Track track;
   LibrarySong(this.songId, this.track);
   factory LibrarySong.fromJson(Map<String, dynamic> j) => LibrarySong(j['id'] as String, Track.fromSong(j));
+  Map<String, dynamic> toJson() => {
+        'id': songId, 'best': track.best.toJson(), 'listings': [for (final l in track.listings) l.toJson()],
+        'image': track.image,
+      };
 }
 
 /// Formats [seconds] as "3:20", or "1:03:20" once an hour or more has elapsed.

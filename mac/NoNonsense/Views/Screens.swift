@@ -378,6 +378,7 @@ struct SearchView: View {
         .onChange(of: results.count, initial: true) { _, n in SelfTest.searchResultCount = n; SelfTest.searchTop = results.first?.best }
         .onChange(of: songLines.map(\.text), initial: true) { _, now in SelfTest.searchLines = now }
         .onChange(of: failed, initial: true) { _, now in SelfTest.searchFailed = now }
+        .onChange(of: isLoading, initial: true) { _, now in SelfTest.searchBusy = now }
         // a self-test plays the first result exactly as a double-click on its row does
         .onReceive(NotificationCenter.default.publisher(for: .selfTestSearch)) { note in
             if let text = note.object as? String { query = text }
@@ -386,7 +387,7 @@ struct SearchView: View {
             if let first = results.first { player.play([first]) }
         }
         #endif
-        .onChange(of: query) { _, new in schedule(new, delay: .milliseconds(350)) }
+        .onChange(of: query) { _, new in schedule(new, delay: .milliseconds(250)) }
         .onChange(of: filter) { schedule(query, delay: .zero) }
         // a search counts as "recent" once it led to music: a song from these results started playing
         .onChange(of: player.current?.id) { _, id in
@@ -412,6 +413,11 @@ struct SearchView: View {
         // loading from the first keystroke, not after the 350 ms pause: "No Results" flashed in that gap (16 of 72
         // samples while typing "arijit", 6 Oct). Only the newest search turns it off: a cancelled one used to, as it died.
         isLoading = true
+        // your songs that match, on screen at once, before the server: those already there first, so they do not move
+        // while they still match. What it answered last stays under them until it answers again
+        let songsShown = filter == .all || filter == .songs
+        let own = songsShown ? Array(Matching.songs(matching: q, in: Array(results.prefix(yours)) + library.held(downloads)).prefix(20)) : []
+        (results, yours) = Matching.under(own, answer: Array(results.dropFirst(yours)), yours: 0)
         task = Task {
             defer { if !Task.isCancelled { isLoading = false } }
             try? await Task.sleep(for: delay)
@@ -420,8 +426,8 @@ struct SearchView: View {
                 let response = try await API.search(q, filter: filter.rawValue)
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: 0.2)) {
-                    results = response.songs.map(Track.init)
-                    yours = response.songs.prefix { $0.inLibrary == true }.count
+                    (results, yours) = Matching.under(own, answer: response.songs.map(Track.init),
+                                                      yours: response.songs.prefix { $0.inLibrary == true }.count)
                     // All shows a shelf of each; a filter shows every one found
                     artists = Array((response.artists ?? []).prefix(filter == .all ? 8 : 60))
                     albums = Array((response.albums ?? []).prefix(filter == .all ? 12 : 60).map(\.best))

@@ -1,18 +1,25 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'api.dart';
 import 'catalog.dart';
 import 'download_store.dart';
 import 'models.dart';
+import 'saved.dart';
 
 /// The user's liked songs, recently played tracks and playlists; the Mac app's equivalent is LibraryStore.
 class Library extends ChangeNotifier {
   List<LibrarySong> liked = [];
   List<LibrarySong> recent = [];
   bool reachable = true;
+  int _account = 0; // sign-out moves it on: an answer asked for before is dropped
   final Map<String, String> _songIds = {}; // maps a listing key to the song id stored on the server
   Set<String> _likedKeys = {};
   final Map<String, Future<void>> _turns = {}; // likes and unlikes of one song run in sequence, so presses do not race
+
+  /// What a tap on Home queues from Recently Played: the last 50. The whole list (200) would leave autoplay hours away.
+  List<Track> get recentQueue => [for (final s in recent.take(50)) s.track];
 
   // Playlists.
   List<PlaylistSummary> playlists = [];
@@ -35,6 +42,7 @@ class Library extends ChangeNotifier {
   /// server), then the liked songs and the playlists opened since the app started. A search finds yours among them
   /// then, by the server's rule (core/matching.dart, #26).
   Iterable<Track> held(DownloadStore downloads) => [
+        for (final song in recent) song.track, // what you played lately first: Search shows them in this order
         for (final item in downloads.items) item.track,
         for (final song in liked) song.track,
         for (final playlist in details.values) ...playlist.tracks,
@@ -92,6 +100,8 @@ class Library extends ChangeNotifier {
 
   /// On sign-out, nothing of that account stays on screen; the next account's library loads when it signs in.
   void clear() {
+    _account++;
+    unawaited(Saved.delete('library')); // the next account does not see this one's
     liked = [];
     recent = [];
     playlists = [];
@@ -104,23 +114,61 @@ class Library extends ChangeNotifier {
 
   /// Reloads liked songs, recent plays and playlists from the server; sets reachable to false when that fails.
   Future<void> refresh() async {
+    final account = _account;
     try {
       final r = await Future.wait([Api.liked(), Api.recent()]);
+      if (account != _account) return;
       liked = r[0];
       recent = r[1];
-      playlists = await Api.playlists();
+      final fresh = await Api.playlists();
+      if (account != _account) return;
+      playlists = fresh;
       reachable = true;
-      _likedKeys = {for (final s in liked) ...s.track.listings.map((l) => l.key)};
-      for (final s in [...liked, ...recent]) {
-        for (final l in s.track.listings) {
-          _songIds[l.key] = s.songId;
-        }
-      }
+      _index();
+      unawaited(_save());
     } catch (_) {
+      if (account != _account) return;
       reachable = false;
     }
     notifyListeners();
   }
+
+  void _index() {
+    _likedKeys = {for (final s in liked) ...s.track.listings.map((l) => l.key)};
+    for (final s in [...liked, ...recent]) {
+      for (final l in s.track.listings) {
+        _songIds[l.key] = s.songId;
+      }
+    }
+  }
+
+  // Kept between launches (16 Dec): the app opens on your library, not on an empty window while it is asked for.
+
+  /// At launch: what was saved, unless the server has already answered.
+  Future<void> restoreSaved() async {
+    final account = _account;
+    final j = await Saved.read('library');
+    if (j == null || account != _account || j['server'] != Api.base || liked.isNotEmpty || recent.isNotEmpty) return;
+    try {
+      final savedLiked = [for (final s in j['liked'] as List) LibrarySong.fromJson(s as Map<String, dynamic>)];
+      final savedRecent = [for (final s in j['recent'] as List) LibrarySong.fromJson(s as Map<String, dynamic>)];
+      final savedPlaylists = [for (final p in j['playlists'] as List) PlaylistSummary.fromJson(p as Map<String, dynamic>)];
+      liked = savedLiked;
+      recent = savedRecent;
+      if (playlists.isEmpty) playlists = savedPlaylists;
+    } catch (_) {
+      return; // written by another version: the server's answer is on its way
+    }
+    _index();
+    notifyListeners();
+  }
+
+  Future<void> _save() => Saved.write('library', {
+        'server': Api.base,
+        'liked': [for (final s in liked) s.toJson()],
+        'recent': [for (final s in recent) s.toJson()],
+        'playlists': [for (final p in playlists) p.toJson()],
+      });
 
   Future<void> toggleLike(Track t) async {
     final was = isLiked(t);
@@ -193,8 +241,12 @@ class Library extends ChangeNotifier {
   }
 
   Future<void> _refreshPlaylists() async {
+    final account = _account;
     try {
-      playlists = await Api.playlists();
+      final fresh = await Api.playlists();
+      if (account != _account) return;
+      playlists = fresh;
+      unawaited(_save());
       notifyListeners();
     } catch (_) {}
   }

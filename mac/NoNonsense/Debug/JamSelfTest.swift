@@ -265,7 +265,7 @@ private final class OtherMember {
 
     func connect(_ room: UUID) async {
         guard let ticket = await call("POST", "ws-ticket").json["ticket"] as? String,
-              let url = API.socketURL("ws/jam", query: [URLQueryItem(name: "ticket", value: ticket),
+              let url = await API.socketURL("ws/jam", query: [URLQueryItem(name: "ticket", value: ticket),
                                                        URLQueryItem(name: "room_id", value: room.uuidString.lowercased())])
         else { return }
         let task = URLSession.shared.webSocketTask(with: url)

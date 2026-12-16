@@ -11,6 +11,8 @@ extension SelfTest {
     private static var startedLibrarySearch = false
     /// What Search's songs show, top to bottom: headings and titles (SearchView sets it); and whether its server failed.
     static var searchLines: [String] = []
+    /// Search is still waiting for the server: your own songs are on screen before it answers.
+    static var searchBusy = false
     static var searchFailed = false
 
     static func runLibrarySearchCheckIfAsked(library: LibraryStore) {
@@ -86,7 +88,7 @@ extension SelfTest {
             NotificationCenter.default.post(name: .selfTestOpen, object: Destination.section(.search))
             try? await Task.sleep(for: .seconds(1))
             NotificationCenter.default.post(name: .selfTestSearch, object: "zanzbar lanterns")
-            _ = await until(30) { searchLines.first == "In Your Library" }
+            _ = await until(30) { searchLines.first == "In Your Library" && !searchBusy }
             check("Search: In Your Library first, with the liked song (typed “zanzbar”)",
                   searchLines.prefix(2) == ["In Your Library", "Zanzibar Lanterns"], "\(searchLines)")
             check("…listed once", searchLines.filter { $0 == "Zanzibar Lanterns" }.count == 1, "\(searchLines)")

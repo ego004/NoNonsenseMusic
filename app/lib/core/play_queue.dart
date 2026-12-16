@@ -54,6 +54,38 @@ class PlayQueue {
   /// Where the queue was started, shown as "From “Gym”". A change by hand clears `source` but keeps this.
   String? origin;
 
+  /// The queue as kept between launches: each song with its copies, its place in your order, and how it got there.
+  Map<String, dynamic> toJson() => {
+        'songs': [
+          for (final e in entries)
+            {
+              'best': e.track.best.toJson(), 'listings': [for (final l in e.track.listings) l.toJson()],
+              'image': e.track.image, 'n': e.n, 'key': e.key, 'queued': e.queued, 'atEnd': e.atEnd, 'autoplay': e.autoplay,
+            }
+        ],
+        'index': index, 'shuffled': isShuffled, 'repeat': repeat.name, 'source': source, 'origin': origin,
+      };
+
+  /// The queue as it was, each song playing the same copy. Throws, changing nothing, on a file it cannot read.
+  void restore(Map<String, dynamic> j) {
+    final songs = [
+      for (final s in (j['songs'] as List).cast<Map<String, dynamic>>())
+        Entry(
+            Track(Listing.fromJson(s['best'] as Map<String, dynamic>),
+                [for (final l in s['listings'] as List) Listing.fromJson(l as Map<String, dynamic>)],
+                image: s['image'] as String?, choosingVersion: false),
+            (s['n'] as num).toDouble(), s['key'] as String,
+            queued: s['queued'] as bool, atEnd: s['atEnd'] as bool, autoplay: s['autoplay'] as bool),
+    ];
+    final at = j['index'] as int, again = Repeat.values.byName(j['repeat'] as String);
+    entries = songs;
+    index = at >= 0 && at < songs.length ? at : 0;
+    isShuffled = j['shuffled'] as bool;
+    repeat = again;
+    source = j['source'] as String?;
+    origin = j['origin'] as String?;
+  }
+
   List<Track> get tracks => entries.map((e) => e.track).toList();
   Track? get current => index >= 0 && index < entries.length ? entries[index].track : null;
   String? get currentKey => index >= 0 && index < entries.length ? entries[index].key : null;

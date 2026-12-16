@@ -653,7 +653,7 @@ class _ResumeCard extends StatelessWidget {
     final s = Scope.of(context);
     final theme = Theme.of(context);
     final ink = theme.colorScheme.onSurface;
-    void play() => s.player.play(s.library.recent.map((x) => x.track).toList(), startAt: 0);
+    void play() => s.player.play(s.library.recentQueue, startAt: 0);
     return GlassPanel(
       padding: const EdgeInsets.all(18),
       child: Row(children: [

@@ -17,7 +17,7 @@ void main() {
     final asked = <(String, String)>[];
     final m = SearchModel(ask: (q, f) async { asked.add((q, f)); return result(songs: 1); }, onSongs: (_) {});
     m.typed('kai');
-    await tester.pump(const Duration(milliseconds: 349));
+    await tester.pump(const Duration(milliseconds: 249));
     expect(asked, isEmpty, reason: 'waits for typing to pause');
     await tester.pump(const Duration(milliseconds: 2));
     m.setFilter(SearchFilter.artists);

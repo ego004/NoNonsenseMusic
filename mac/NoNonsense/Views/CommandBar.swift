@@ -194,9 +194,9 @@ final class CommandBarState {
 
     // MARK: - what the list holds
 
-    /// What is typed changed: the first row is chosen again, and songs are looked for once typing pauses (250 ms; two
-    /// letters or more). The search before is cancelled; an answer to older words that still comes is dropped. The songs
-    /// found stay until the new answer, which replaces them.
+    /// What is typed changed: the first row is chosen again, your songs that match are listed at once (two letters or
+    /// more), and the server is asked once typing pauses (250 ms). The search before is cancelled; an answer to older
+    /// words that still comes is dropped. What it answered last stays under yours until the new answer.
     private func typed() {
         search?.cancel()
         asked += 1
@@ -209,6 +209,11 @@ final class CommandBarState {
         }
         if !searching { searching = true }
         let mine = asked
+        // your songs that match, at once; the answer goes under them
+        let own = context.map { Array(Matching.songs(matching: words, in: Array(songs.prefix(yours)) + $0.library.held($0.downloads)).prefix(5)) } ?? []
+        let now = Matching.under(own, answer: Array(songs.dropFirst(yours)), yours: 0)
+        songs = Array(now.songs.prefix(5))
+        yours = min(5, now.yours)
         search = Task {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
@@ -217,11 +222,13 @@ final class CommandBarState {
             let response = try? await API.search(words, filter: SearchFilter.songs.rawValue)
             guard mine == asked else { return }
             if let response {
-                songs = response.songs.prefix(5).map(Track.init)
-                yours = min(5, response.songs.prefix { $0.inLibrary == true }.count)
+                let shown = Matching.under(own, answer: response.songs.map(Track.init),
+                                           yours: response.songs.prefix { $0.inLibrary == true }.count)
+                songs = Array(shown.songs.prefix(5))
+                yours = min(5, shown.yours)
             } else {
-                songs = context.map { Array(Matching.songs(matching: words, in: $0.library.held($0.downloads)).prefix(5)) } ?? []
-                yours = songs.count
+                songs = own
+                yours = own.count
             }
             searching = false
         }

@@ -6,6 +6,8 @@ import Observation
 final class LibraryStore {
     private(set) var liked: [Track] = []
     private(set) var recent: [Track] = []
+    /// What a tap on Home queues from Recently Played: the last 50. The whole list (200) would leave autoplay hours away.
+    var recentQueue: [Track] { Array(recent.prefix(50)) }
     /// "source:id" of every listing of every liked song: a search result is liked
     /// if ANY of its listings is in here (search results have no song IDs yet).
     private(set) var likedKeys: Set<String> = []
@@ -13,11 +15,11 @@ final class LibraryStore {
 
     func isLiked(_ track: Track) -> Bool { track.listings.contains { likedKeys.contains($0.key) } }
 
-    /// The songs of yours this app holds when the server cannot be reached: the downloads first (they play with no
-    /// server), then the liked songs and the playlists opened since the app started. A search finds yours among them
-    /// then, by the server's rule (Matching, #26).
+    /// The songs of yours this app holds: what you played lately first, then the downloads (they play with no server),
+    /// the liked songs and the playlists opened since the app started. Search shows yours among them as you type, by
+    /// the server's rule (Matching, #26), and they are all it finds with no server.
     func held(_ downloads: DownloadStore) -> [Track] {
-        downloads.tracks + liked + details.values.flatMap(\.tracks)
+        recent + downloads.tracks + liked + details.values.flatMap(\.tracks)
     }
 
     /// The server's last answers, and the version (Settings › Playback) the tracks were built for. Observation counts
@@ -40,10 +42,12 @@ final class LibraryStore {
 
     func refresh() async {
         refreshed = .now
+        let mine = account
         do {
             async let likedSongs = API.liked()
             async let recentSongs = API.recent()
             let (l, r) = try await (likedSongs, recentSongs)
+            guard mine == account else { return }
             apply(liked: l, recent: r)
         } catch {
             // a failure keeps the last good lists; the connection banner (Connectivity) says when the server is gone
@@ -51,15 +55,66 @@ final class LibraryStore {
         await refreshPlaylists()
     }
 
-    /// After a song starts: only Recently Played can have changed. One request instead of three (liked, recent, playlists).
+    // MARK: - kept between launches (16 Dec)
+
+    /// The server's last answers, on disk: the app opens on your library, not on an empty window while it is asked for.
+    private nonisolated struct Saved: Codable, Sendable {
+        let server: String
+        let liked: [LibrarySong], recent: [LibrarySong], playlists: [PlaylistSummary]
+    }
+    private static let savedFile = TokenStore.appFolder.appending(path: "library.json")
+    /// false in self-tests, whose accounts are new each run.
+    @ObservationIgnored var keeps = true
+    /// Sign-out moves it on: an answer asked for before is dropped, not shown to (or saved for) the next account.
+    @ObservationIgnored private var account = 0
+    @ObservationIgnored private var saveTurn: Task<Void, Never>?
+
+    /// At launch: what was saved, unless the server has already answered.
+    func restoreSaved() async {
+        guard keeps, lastLiked == nil, lastRecent == nil else { return }
+        let file = Self.savedFile
+        let saved = await Task.detached(priority: .userInitiated) {
+            (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
+        }.value
+        guard let saved, saved.server == API.baseURL.absoluteString, lastLiked == nil, lastRecent == nil else { return }
+        if playlists.isEmpty { playlists = saved.playlists }       // first: applying the songs saves all three again
+        apply(liked: saved.liked, recent: saved.recent)
+    }
+
+    private func save() {
+        guard keeps, let liked = lastLiked, let recent = lastRecent else { return }
+        let saved = Saved(server: API.baseURL.absoluteString, liked: liked, recent: recent, playlists: playlists)
+        write { try? JSONEncoder().encode(saved).write(to: $0, options: .atomic) }
+    }
+
+    private func forgetSaved() {
+        guard keeps else { return }
+        write { try? FileManager.default.removeItem(at: $0) }
+    }
+
+    /// File changes one at a time and in order, off the main thread.
+    private func write(_ work: @escaping @Sendable (URL) -> Void) {
+        let previous = saveTurn, file = Self.savedFile
+        saveTurn = Task.detached(priority: .utility) {
+            await previous?.value
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            work(file)
+        }
+    }
+
+    /// After a song starts: only Recently Played can have changed, and only at its top. One request instead of three
+    /// (liked, recent, playlists), for five songs put before the ones held: all 200 are 329 KB, asked at every song.
     func refreshRecent() async {
-        guard let r = try? await API.recent() else { return }
-        apply(liked: nil, recent: r)
+        let mine = account
+        guard let top = try? await API.recent(limit: lastRecent == nil ? 200 : 5), mine == account else { return }
+        let ids = Set(top.map(\.id))
+        apply(liked: nil, recent: Array((top + (lastRecent ?? []).filter { !ids.contains($0.id) }).prefix(200)))
     }
 
     /// After a ♥: only the liked songs can have changed (#12: the whole library was asked again).
     private func refreshLiked() async {
-        guard let l = try? await API.liked() else { return }
+        let mine = account
+        guard let l = try? await API.liked(), mine == account else { return }
         apply(liked: l, recent: nil)
     }
 
@@ -87,6 +142,7 @@ final class LibraryStore {
             if keys != likedKeys { likedKeys = keys }
         }
         guard changed else { return }
+        save()
         songIDs = [:]
         for song in (lastLiked ?? []) + (lastRecent ?? []) { for listing in song.listings { songIDs[listing.key] = song.id } }
     }
@@ -183,8 +239,10 @@ final class LibraryStore {
 
     /// The session ended: nothing of that account stays on screen for the next one.
     func clear() {
+        account += 1
         liked = []; recent = []; likedKeys = []; songIDs = [:]
         lastLiked = nil; lastRecent = nil
+        forgetSaved()                                              // the next account does not see this one's
         playlists = []; details = [:]; localEdits = [:]
         likeTurns = [:]
         newPlaylistRequest = nil; renameRequest = nil; deleteRequest = nil; shareRequest = nil; leaveRequest = nil
@@ -193,7 +251,8 @@ final class LibraryStore {
 
     func refreshPlaylists() async {
         // a failure keeps the last good list; the same list is not assigned again (the sidebar and Home would redraw)
-        if let fresh = try? await API.playlists(), fresh != playlists { playlists = fresh }
+        let mine = account
+        if let fresh = try? await API.playlists(), mine == account, fresh != playlists { playlists = fresh; save() }
     }
 
     /// Loads one playlist's rows. False: it no longer exists (deleted, maybe on another device).

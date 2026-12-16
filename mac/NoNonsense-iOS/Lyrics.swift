@@ -88,7 +88,7 @@ struct LyricsPanel: View {
         if let credit {
             Text(credit).font(.caption).opacity(0.6).lineLimit(1)
         } else if case .found(let found) = state, let source = found.sourceName {
-            Text(found.synced ? "from \(source)" : "from \(source) · not timed").font(.caption).opacity(0.6).lineLimit(1)
+            Text(found.synced ? "from \(source)" : "from \(source), not synced").font(.caption).opacity(0.6).lineLimit(1)
         }
     }
 

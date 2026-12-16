@@ -124,11 +124,13 @@
 		C2F8B36F2094C626C85CAD53 /* Browse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 241C02CAD86BD53024EE3BE2 /* Browse.swift */; };
 		C3D45EF8E04EE77DA5CECD1A /* Home.swift in Sources */ = {isa = PBXBuildFile; fileRef = 219EB9D529F5EF24B0F08DDD /* Home.swift */; };
 		C3FB1DA9FD1BE8440D2EA28C /* SoundProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03362F227F7148FC5A803F7F /* SoundProfiles.swift */; };
+		C5B4CCFE098C33498DB34745 /* FastRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A69D82E75D1C108041DA8F7 /* FastRoute.swift */; };
 		C5B5A37F4D1C7F522B05263C /* HeadphoneCorrection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D3EAF180A8B0220D0DC10F /* HeadphoneCorrection.swift */; };
 		C8B135F72886C4AAE81D447B /* HeadphoneCorrection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49D3EAF180A8B0220D0DC10F /* HeadphoneCorrection.swift */; };
 		D044B7F4E4BE1BD07AC6E6B1 /* SelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C3D0063CBD5878029E2E727 /* SelfTest.swift */; };
 		D14701BCE220BFFE52359ABA /* Social.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EC180CBD9CAE5022E863BAD /* Social.swift */; };
 		D6C295E72FEA5C8128DA9059 /* JamViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 488DEC685DA0304B893444B7 /* JamViews.swift */; };
+		DAD6B3DA5C509333C43C6A3B /* FastRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A69D82E75D1C108041DA8F7 /* FastRoute.swift */; };
 		DCCD7240C95BC127C6A616B0 /* Lyrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = B544CEEADCFD112FCF40773D /* Lyrics.swift */; };
 		DE9674C8CC7868EC373F0B5D /* PhoneSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = D250D6817494B5B25927534F /* PhoneSettings.swift */; };
 		DF808D3E3C6EC312A9601EB4 /* PlaylistLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = F07FEC0506650B4C844D25EA /* PlaylistLink.swift */; };
@@ -189,6 +191,7 @@
 		172BF860B15E1251D0DF0E1C /* YouTubeLookup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeLookup.swift; sourceTree = "<group>"; };
 		187B65FDE5C1D9B4300ACE83 /* Screens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screens.swift; sourceTree = "<group>"; };
 		18C1A9DC93EAF19E0637D439 /* Prefetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Prefetcher.swift; sourceTree = "<group>"; };
+		1A69D82E75D1C108041DA8F7 /* FastRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FastRoute.swift; sourceTree = "<group>"; };
 		1A9592945899992685A5DA42 /* ShotsSelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShotsSelfTest.swift; sourceTree = "<group>"; };
 		1ED8D65E869B635E8873CD76 /* NoNonsense.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NoNonsense.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		219EB9D529F5EF24B0F08DDD /* Home.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Home.swift; sourceTree = "<group>"; };
@@ -432,6 +435,7 @@
 				C1CCB0A2FA5D8AEBEEC6204F /* Connectivity.swift */,
 				413FB74B40D0CE16AB8515BB /* DownloadStore.swift */,
 				4BE03707689D95331FD49A82 /* Equalizer.swift */,
+				1A69D82E75D1C108041DA8F7 /* FastRoute.swift */,
 				26CFDB9AA45C45E878F131FD /* Footprint.swift */,
 				49D3EAF180A8B0220D0DC10F /* HeadphoneCorrection.swift */,
 				042D0FF9C7398E462F7EEAD9 /* Jam.swift */,
@@ -638,6 +642,7 @@
 				24BAE3FB97B1C7FFE1C248AD /* Equalizer.swift in Sources */,
 				456A4EBD365B61228E2E70E5 /* EqualizerSelfTest.swift in Sources */,
 				0C826E77A187FE0CCA50931C /* EqualizerView.swift in Sources */,
+				C5B4CCFE098C33498DB34745 /* FastRoute.swift in Sources */,
 				243BA470092BE8B508E40FE8 /* Footprint.swift in Sources */,
 				64A7B46DA22A24AE43F3ED27 /* Friends.swift in Sources */,
 				2433233A2008A8336AACD030 /* FriendsSelfTest.swift in Sources */,
@@ -717,6 +722,7 @@
 				474617AF6DD565D08BA8B785 /* DownloadStore.swift in Sources */,
 				3D3B45152DF976EE5FFD22C4 /* Downloads.swift in Sources */,
 				E6CB162CD9456A9FBAC68BE0 /* Equalizer.swift in Sources */,
+				DAD6B3DA5C509333C43C6A3B /* FastRoute.swift in Sources */,
 				EFC7F87D81EFD0E8E81C07F6 /* Footprint.swift in Sources */,
 				F609AC4C0AC6DCB790974D83 /* Friends.swift in Sources */,
 				C5B5A37F4D1C7F522B05263C /* HeadphoneCorrection.swift in Sources */,

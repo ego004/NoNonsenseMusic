@@ -650,7 +650,7 @@ struct LyricsPanel: View {
             if let credit {
                 Text(credit).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if case .found(let found) = state, let source = found.sourceName {
-                Text(found.synced ? "from \(source)" : "from \(source) · not timed")
+                Text(found.synced ? "from \(source)" : "from \(source), not synced")
                     .textStyle(.caption).foregroundStyle(.secondary)
             }
             // Genius's About this song: a glass popover, as Apple's apps show more about a thing

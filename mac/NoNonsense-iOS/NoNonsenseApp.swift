@@ -72,6 +72,8 @@ private struct Gate: View {
         case .signedOut: SignInScreen()
         case .signedIn:
             MainTabs()
+                // what you left, from the phone's own files: on screen before the server is asked
+                .task { await library.restoreSaved(); await player.restorePlace() }
                 .task {
                     Social.shared.start()
                     JamSession.shared.player = player

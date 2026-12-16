@@ -487,7 +487,7 @@ final class JamSession {
 
     private func connectOnce(_ room: UUID) async -> Bool {
         guard let ticket = try? await API.socketTicket(),
-              let url = API.socketURL("ws/jam", query: [URLQueryItem(name: "ticket", value: ticket),
+              let url = await API.socketURL("ws/jam", query: [URLQueryItem(name: "ticket", value: ticket),
                                                        URLQueryItem(name: "room_id", value: room.uuidString.lowercased())])
         else { return false }
         let task = URLSession.shared.webSocketTask(with: url)

@@ -147,6 +147,13 @@ class _CommandBarState extends State<CommandBar> {
       _searching = q.length >= 2;
     });
     if (q.length < 2) return;
+    // your songs that match, at once; the answer goes under them
+    final mine = matchingSongs(q, [..._songs.take(_yours), ...Scope.of(context).library.held(DownloadStore.shared)]).take(5).toList();
+    final others = SearchResult(songs: _songs.sublist(_yours)).under(mine);
+    setState(() {
+      _songs = others.songs.take(5).toList();
+      _yours = math.min(others.yours, 5);
+    });
     _wait = Timer(const Duration(milliseconds: 250), () async {
       SearchResult found;
       try {
@@ -159,9 +166,10 @@ class _CommandBarState extends State<CommandBar> {
         found = SearchResult(songs: own, yours: own.length);
       }
       if (!mounted || asked != _asked) return;
+      final shown = found.under(mine);
       setState(() {
-        _songs = found.songs.take(5).toList();
-        _yours = math.min(found.yours, 5);
+        _songs = shown.songs.take(5).toList();
+        _yours = math.min(shown.yours, 5);
         _searching = false;
       });
     });

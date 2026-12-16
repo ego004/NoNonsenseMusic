@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../core/download_store.dart';
+import '../core/library.dart';
 import '../core/models.dart';
 import '../core/recent_searches.dart';
 import '../core/search_model.dart';
@@ -31,14 +32,22 @@ class SearchScreen extends StatefulWidget {
 
 class _SearchScreenState extends State<SearchScreen> {
   final _field = TextEditingController();
-  // with no server, the songs of yours this app holds (#26)
-  late final _model = SearchModel(held: () => Scope.of(context).library.held(DownloadStore.shared));
+  // the songs of yours this app holds: shown as you type, and all there is with no server (#26)
+  late final _model = SearchModel(held: () => _library!.held(DownloadStore.shared));
+  Library? _library;
 
   @override
   void initState() {
     super.initState();
     RecentSearches.shared.load();
-    if (widget.initial.isNotEmpty) {
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final first = _library == null;
+    _library = Scope.of(context).library;        // not readable in initState, and typing needs it at once
+    if (first && widget.initial.isNotEmpty) {
       _field.text = widget.initial;
       _model.typed(widget.initial);
       _model.submit();

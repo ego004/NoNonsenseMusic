@@ -23,12 +23,13 @@ enum SearchFilter {
 
 /// The state of the Search screen: what was typed, the chosen filter, and the newest answer.
 ///
-/// A query runs [delay] after typing stops (350 ms, as on the Mac). Choosing another filter asks again at once with
+/// Your songs that match are on screen as you type (from [held]), before anything is asked. A query runs [delay] after
+/// typing stops (250 ms, as on the Mac), and its answer goes under them. Choosing another filter asks again at once with
 /// that filter. Only the newest question's answer is kept, so a slow older one never replaces a newer one. When the
 /// server cannot be asked, the answer is the songs of yours among those [held] gives (Library.held), by the server's
 /// rule (#26).
 class SearchModel extends ChangeNotifier {
-  SearchModel({Future<SearchResult> Function(String query, String filter)? ask, this.delay = const Duration(milliseconds: 350),
+  SearchModel({Future<SearchResult> Function(String query, String filter)? ask, this.delay = const Duration(milliseconds: 250),
       void Function(List<Track> top)? onSongs, Iterable<Track> Function()? held})
       : _ask = ask ?? ((q, f) => Catalog.search(q, filter: f)),
         _onSongs = onSongs ?? _warmTop,
@@ -41,6 +42,10 @@ class SearchModel extends ChangeNotifier {
 
   /// How many of each kind "All" shows in its shelves, and a single kind in its grid.
   static const shelfArtists = 8, shelfAlbums = 12, gridLimit = 60;
+
+  /// How many of your own songs are shown as you type: the server's LIBRARY_SONGS.
+  static const ownLimit = 20;
+  List<Track> _own = const [];
 
   String query = '';
   SearchFilter filter = SearchFilter.all;
@@ -66,7 +71,21 @@ class SearchModel extends ChangeNotifier {
   /// not flash in the gap.
   void typed(String text) {
     query = text;
+    _showOwn();
     _schedule(delay);
+  }
+
+  /// Your songs that match, at once. What the server answered last stays under them until it answers again.
+  void _showOwn() {
+    final q = query.trim();
+    final songsShown = filter == SearchFilter.all || filter == SearchFilter.songs;
+    // those of yours already on screen come first, so they do not move while they still match
+    final onScreen = result.songs.take(result.yours);
+    _own = q.isEmpty || !songsShown ? const [] : matchingSongs(q, [...onScreen, ..._held()]).take(ownLimit).toList();
+    if (q.isEmpty) return;
+    final others = SearchResult(songs: result.songs.sublist(result.yours), artists: result.artists,
+        albums: result.albums, sources: result.sources);
+    result = others.under(_own);
   }
 
   /// Enter pressed: ask now.
@@ -76,6 +95,7 @@ class SearchModel extends ChangeNotifier {
   void setFilter(SearchFilter next) {
     if (next == filter) return;
     filter = next;
+    _showOwn();
     _schedule(Duration.zero);
     notifyListeners();
   }
@@ -97,9 +117,9 @@ class SearchModel extends ChangeNotifier {
       try {
         final found = await _ask(q, asking.parameter);
         if (mine != _asked) return; // a newer question is on its way, so this answer is stale
-        result = found;
+        result = found.under(_own);
         loading = failed = false;
-        _onSongs(found.songs);
+        _onSongs(result.songs);
       } catch (_) {
         if (mine != _asked) return;
         // no server: the songs of yours this app holds that match. Songs alone: artists and albums come only from it

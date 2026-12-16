@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'fast_route.dart';
 import 'models.dart';
 import 'youtube.dart';
 
@@ -16,7 +17,8 @@ class Api {
   static String base = defaultServer;
 
   /// One client reused across requests, not one per request. Tests replace it with a MockClient.
-  static http.Client client = http.Client();
+  /// Requests to the server go by its faster address when it has one (fast_route.dart).
+  static http.Client client = RoutedClient(http.Client(), () => base);
 
   /// The signed-in session's token, set by Auth, sent on every request as `Authorization: Bearer …`.
   static String? token;
@@ -188,7 +190,7 @@ class Api {
 
   /// Return the songs the user played recently.
   static Future<List<LibrarySong>> recent() async =>
-      ((await _get('recent')) as List)
+      ((await _get('recent', {'limit': '200'})) as List) // the most the server gives; its default 50 is a day or two
           .map((s) => LibrarySong.fromJson(s as Map<String, dynamic>))
           .toList();
 
@@ -421,6 +423,12 @@ class PlaylistSummary {
     source: j['source'] as String?,
     sourceId: j['source_id'] as String?,
   );
+
+  /// As the server sends it: the app keeps the list between launches.
+  Map<String, dynamic> toJson() => {
+        'id': id, 'name': name, 'song_count': songCount, 'duration': duration, 'public': public, 'role': role,
+        'kind': kind, 'source': source, 'source_id': sourceId,
+      };
 
   bool get isOwner => role == 'owner';
   bool get isAlbum => kind == 'album';

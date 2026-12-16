@@ -56,7 +56,7 @@ class LyricsPanel extends StatelessWidget {
               Expanded(
                 child: Align(
                   alignment: Alignment.centerRight,
-                  child: Text(found.synced ? 'from ${found.sourceName}' : 'from ${found.sourceName} · not timed',
+                  child: Text(found.synced ? 'from ${found.sourceName}' : 'from ${found.sourceName}, not synced',
                       maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
                 ),
               ),
