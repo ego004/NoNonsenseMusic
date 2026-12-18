@@ -10,6 +10,7 @@ per song and the server keeps the answer for everyone (GeniusCache in cache.py).
 import asyncio
 import logging
 import re
+import time
 
 import httpx
 from rapidfuzz import fuzz
@@ -27,6 +28,12 @@ TITLE_MATCH = 85
 ARTIST_MATCH = 70
 # "Song (feat. Someone)", "Song - Remastered 2011", "Song [Live]": titles are compared without these suffixes.
 EXTRAS = re.compile(r"\s*[(\[].*?[)\]]|\s+-\s+.*$")
+
+# When the website's API refuses (403, or 429 too many requests), it is left alone for this long while the official API
+# can answer in its place. It refused this server every time (measured 18 Dec: 0.2-0.4 s each, and a lookup asks it twice
+# in a row before the official API is tried), so each song's notes waited 0.4-0.8 s on requests that were sure to fail.
+WEBSITE_REST = 30 * 60
+_rests_until = 0.0                                              # time.monotonic() until which the website is not asked
 
 logger = logging.getLogger(__name__)
 http = SharedClient(timeout=8, headers={"User-Agent": "NoNonsenseMusic (https://github.com/ego004/NoNonsenseMusic)"},
@@ -52,6 +59,10 @@ async def find_notes(song: GeniusRequest) -> GeniusResponse:
     return GeniusResponse(url=hit.get("url"), notes=notes(referents["referents"]), about=about(details["song"]))
 
 
+class WebsiteResting(Exception):
+    """The website's API refused a moment ago: the official API is asked first (see WEBSITE_REST)."""
+
+
 async def search(query: str) -> list[dict]:
     """Return the songs among the search hits.
 
@@ -61,7 +72,7 @@ async def search(query: str) -> list[dict]:
     try:
         response = await website("/search/song", {"q": query, "per_page": 5})
         return [hit["result"] for section in response["sections"] for hit in section["hits"]]
-    except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+    except (httpx.HTTPError, WebsiteResting, KeyError, TypeError, ValueError) as e:
         response = await official("/search", {"q": query}, because=e)
         return [hit["result"] for hit in response["hits"] if hit.get("type") == "song"]
 
@@ -70,13 +81,24 @@ async def ask(path: str, params: dict) -> dict:
     """Return the same path from either API, the website's first."""
     try:
         return await website(path, params)
-    except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+    except (httpx.HTTPError, WebsiteResting, KeyError, TypeError, ValueError) as e:
         return await official(path, params, because=e)
 
 
 async def website(path: str, params: dict) -> dict:
-    """Return the website API's response body for a path, or raise when the request fails."""
+    """Return the website API's response body for a path, or raise when the request fails.
+
+    Raise WebsiteResting without asking while it rests. A refusal starts the rest only where the official API can take
+    over (a token is set): without one, the website is the only way there is, and is asked every time.
+    """
+    global _rests_until
+    if time.monotonic() < _rests_until:
+        raise WebsiteResting()
     r = await http.client.get(WEBSITE + path, params=params)
+    if r.status_code in (403, 429) and settings.genius_access_token:
+        _rests_until = time.monotonic() + WEBSITE_REST
+        logger.info("genius: the website's API refused (%s): the official API for the next %d minutes", r.status_code,
+                    WEBSITE_REST // 60)
     r.raise_for_status()
     return r.json()["response"]
 
@@ -89,7 +111,8 @@ async def official(path: str, params: dict, because: Exception) -> dict:
     token = settings.genius_access_token
     if not token:
         raise GeniusUnavailable(f"Genius's website API failed ({type(because).__name__}) and there is no GENIUS_ACCESS_TOKEN")
-    logger.info("genius: the website's API failed (%s): the official API instead", type(because).__name__)
+    if not isinstance(because, WebsiteResting):                 # resting is said once, when it begins (website)
+        logger.info("genius: the website's API failed (%s): the official API instead", type(because).__name__)
     try:
         r = await http.client.get(OFFICIAL + path, params=params, headers={"Authorization": f"Bearer {token}"})
         r.raise_for_status()

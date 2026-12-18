@@ -34,16 +34,17 @@ SONG = {"song": {"description": {"plain": "A song written for these tests."},
 def fake_genius(monkeypatch):
     """Record every request and answer from canned payloads.
 
-    With state["website"] set to False, the website API answers 500 while the official API
+    With state["website"] set to False, the website API answers 500 (to "refused", 403) while the official API
     still answers, but only for the token in settings.genius_access_token.
     """
     state = {"website": True, "hits": [HIT], "requests": []}
+    monkeypatch.setattr(genius, "_rests_until", 0.0)          # one test's refusal is not the next test's rest
 
     def handler(request: httpx.Request):
         state["requests"].append(request)
         official = request.url.host == "api.genius.com"
-        if not official and not state["website"]:
-            return httpx.Response(500)
+        if not official and state["website"] is not True:
+            return httpx.Response(403 if state["website"] == "refused" else 500)
         if official and request.headers.get("authorization") != "Bearer a test token":
             return httpx.Response(401)
         path = request.url.path.removeprefix("/api")
@@ -96,6 +97,50 @@ async def test_the_official_api_with_the_token_when_the_website_api_breaks(fake_
     reply = await genius.find_notes(song())
     assert len(reply.notes) == 2
     assert {r.url.host for r in fake_genius["requests"] if r.headers.get("authorization")} == {"api.genius.com"}
+
+
+def website_requests(state) -> int:
+    return sum(r.url.host == "genius.com" for r in state["requests"])
+
+
+@pytest.mark.anyio
+async def test_a_refusal_rests_the_website_api_while_the_official_one_can_answer(fake_genius, monkeypatch):
+    """genius.com answers this server 403 every time (measured 18 Dec: 0.2-0.4 s each, two in a row per lookup before the
+    official API was asked). Once it has refused, the official API is asked first for a while."""
+    fake_genius["website"] = "refused"
+    monkeypatch.setattr(settings, "genius_access_token", "a test token")
+    assert len((await genius.find_notes(song())).notes) == 2
+    assert website_requests(fake_genius) == 1, "only the search was sent to the website: it refused, and the rest followed"
+    assert len((await genius.find_notes(song())).notes) == 2
+    assert website_requests(fake_genius) == 1, "the website is not asked again while it rests"
+
+    # the rest is over: the website is asked once more, and used when it answers
+    monkeypatch.setattr(genius, "_rests_until", 0.0)
+    fake_genius["website"] = True
+    assert len((await genius.find_notes(song())).notes) == 2
+    assert website_requests(fake_genius) == 4, "the search, the notes and the details all went to the website again"
+
+
+@pytest.mark.anyio
+async def test_an_error_that_is_not_a_refusal_rests_nothing(fake_genius, monkeypatch):
+    fake_genius["website"] = False                               # 500: a bad moment, not a "no"
+    monkeypatch.setattr(settings, "genius_access_token", "a test token")
+    await genius.find_notes(song())
+    first = website_requests(fake_genius)
+    await genius.find_notes(song())
+    assert website_requests(fake_genius) == 2 * first, "asked again as before"
+
+
+@pytest.mark.anyio
+async def test_without_a_token_the_website_api_is_never_rested(fake_genius, monkeypatch):
+    fake_genius["website"] = "refused"                           # it is the only way there is: it keeps being asked
+    monkeypatch.setattr(settings, "genius_access_token", None)
+    for _ in range(2):
+        with pytest.raises(genius.GeniusUnavailable):
+            await genius.find_notes(song())
+    assert website_requests(fake_genius) == 2
+    fake_genius["website"] = True
+    assert len((await genius.find_notes(song())).notes) == 2, "and it works the moment it answers"
 
 
 def test_the_route_asks_genius_once_for_everyone_and_keeps_no_failure(fake_genius, monkeypatch):
