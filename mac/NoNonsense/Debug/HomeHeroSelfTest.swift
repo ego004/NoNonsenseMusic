@@ -84,8 +84,11 @@ extension SelfTest {
                 for song in found.songs.prefix(14) {
                     do { try await API.event(song.listings, type: "play", position: 0) } catch { refused += 1 }
                 }
-                await library.refreshRecent()
-                // what the shelf below is made of (CI, 16 Dec: it held 5 covers where 14 were played)
+                // the full load the app does at launch, not refreshRecent: that is the one after a play, which asks for the five
+                // newest only (a song just started can only have put one at the top). It was this test's call to it that held
+                // the shelf to 5 covers where 14 were played (CI, 16-18 Dec)
+                await library.refresh()
+                // what the shelf below is made of
                 report("homehero: the search found \(found.songs.count) songs, \(refused) of the plays were refused, Recently Played holds \(library.recent.count)")
                 played = !library.recent.isEmpty
             }

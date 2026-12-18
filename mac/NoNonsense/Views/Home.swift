@@ -305,6 +305,10 @@ private struct ShelfScroller: NSViewRepresentable {
         handle.view = view
         view.more = more
         view.before = before
+        // Every update of the shelf looks again, once SwiftUI has laid it out: the notifications below cover the clip and its
+        // content moving or changing size, not the insets settling or the content view being replaced, and a reading taken
+        // before that stayed (CI, 18 Dec: five covers that all fit, the arrow still on "more", the shelf at its end)
+        view.recheck()
     }
 }
 
@@ -369,6 +373,12 @@ private final class ShelfScrollerView: NSView {
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.215, 0.61, 0.355, 1)
             clip.animator().setBoundsOrigin(NSPoint(x: min(now.origin + now.width * 0.8, now.end), y: clip.bounds.minY))
         }
+    }
+
+    /// Looks again after the layout that is under way: only a change of what shows is reported, so asking again costs a
+    /// few comparisons, and the arrow can no longer stay as an early, wrong reading left it.
+    func recheck() {
+        DispatchQueue.main.async { [weak self] in self?.check() }
     }
 
     /// Tells the shelf when more comes to lie to the right, or stops (4 pt to spare, as in the Windows app). Later, not
