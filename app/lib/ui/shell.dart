@@ -130,6 +130,21 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     }
   }
 
+  /// Whether the layout last built was a phone's. BrowseNav is the wide layout's own stack of pages (BrowseHost draws
+  /// it); the phone layout draws none of it, its pages are routes. A phone turned sideways is wide (700 dp and over): a
+  /// page opened then stayed on that stack when it was turned back, unseen, and each Back popped nothing you could see
+  /// ("sometimes when I slide to go back, it doesn't go back", 18 Dec).
+  bool? _wasPhone;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // acts on a change of layout only: this runs for every change of anything the shell reads (see below)
+    final phone = isPhone(context);
+    if (phone && _wasPhone == false) BrowseNav.shared.clear();
+    _wasPhone = phone;
+  }
+
   // Runs once, when the window opens. Reading these values in didChangeDependencies would run it again whenever
   // anything the shell reads changes (the theme, once per song since the accent follows the cover; the window's
   // size), which produces 266 /playlists requests in an evening.

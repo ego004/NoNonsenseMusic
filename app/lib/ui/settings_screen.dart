@@ -1,11 +1,13 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../core/android_sound.dart';
 import '../core/api.dart';
 import '../core/discord.dart';
+import '../core/playback_log.dart';
 import '../core/settings.dart';
 import '../core/translation.dart';
 import 'account_settings.dart';
@@ -24,6 +26,7 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  String? _logNote; // the playback log row's answer once it was tapped: how many lines were copied, or that there are none
   bool _checkingUpdate = false;
 
   TextEditingController? _field;
@@ -240,6 +243,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     if (mounted) setState(() => _checkingUpdate = false);
                   }
                 },
+        ),
+        ListTile(
+          title: const Text('Copy Playback Log'),
+          subtitle: Text(_logNote ?? 'What the player did when a song would not play, newest last. Paste it where you can send it on.'),
+          trailing: _logNote == null || _logNote!.startsWith('Nothing') ? null : const Icon(Icons.check),
+          onTap: () async {
+            final lines = (await PlaybackLog.read()).trimRight().split('\n').where((l) => l.isNotEmpty).toList();
+            // the newest 200 lines: a whole log (up to 400 KB) is more than the system's clipboard takes in one go
+            final newest = lines.length > 200 ? lines.sublist(lines.length - 200) : lines;
+            if (newest.isNotEmpty) await Clipboard.setData(ClipboardData(text: newest.join('\n')));
+            if (mounted) setState(() => _logNote = newest.isEmpty ? 'Nothing has gone wrong yet: the log is empty.' : 'Copied the newest ${newest.length} lines.');
+          },
         ),
         SwitchListTile(
           value: s.settings.explicit,

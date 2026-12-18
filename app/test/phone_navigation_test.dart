@@ -10,6 +10,7 @@ import 'package:nononsense/core/lyrics.dart';
 import 'package:nononsense/core/player.dart';
 import 'package:nononsense/core/recent_searches.dart';
 import 'package:nononsense/core/settings.dart';
+import 'package:nononsense/ui/browse_nav.dart';
 import 'package:nononsense/ui/now_playing.dart';
 import 'package:nononsense/ui/phone_page.dart';
 import 'package:nononsense/ui/scope.dart';
@@ -17,6 +18,7 @@ import 'package:nononsense/ui/shell.dart';
 import 'package:nononsense/ui/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'fake_http.dart' show FakeServer, useServer;
 import 'redesign_shell_test.dart' show close;
 import 'zz_concept_settle_test.dart' show song;
 
@@ -171,6 +173,27 @@ void main() {
     expect(find.byType(PageBackButton), findsNothing, reason: 'the page is gone');
     expect(tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex, 1, reason: 'on Search');
     await close(tester);
+  });
+
+  testWidgets('a page opened while the screen was wide (turned sideways) leaves nothing behind that swallows Back', (tester) async {
+    useServer(FakeServer((method, path, body) async => (404, {'detail': 'none'})));
+    await phone(tester);
+    await tester.tap(find.text('Library').last);
+    await settle(tester);
+    // turned sideways the screen is 900 wide, past the phone layout: a page opens inside the content, on BrowseNav
+    tester.view.physicalSize = const Size(900, 400);
+    await settle(tester);
+    openBrowse(tester.element(find.byType(Shell)), const ArtistNamed('Arijit Singh'));
+    await settle(tester);
+    expect(BrowseNav.shared.path, isNotEmpty, reason: 'the wide layout stacks the page itself');
+    // and upright again: the phone layout draws no such stack, so nothing of it may stay to be popped unseen
+    tester.view.physicalSize = const Size(400, 800);
+    await settle(tester);
+    expect(BrowseNav.shared.path, isEmpty, reason: 'a page the phone layout cannot draw');
+    await systemBack(tester);
+    expect(find.textContaining('Good '), findsWidgets, reason: 'the first Back from Library is Home, not a step nobody sees');
+    await close(tester);
+    BrowseNav.shared.clear();
   });
 
   testWidgets('Search shows the recent searches under the empty field; × forgets one and Clear forgets all', (tester) async {

@@ -13,6 +13,7 @@ import 'package:nononsense/core/audio_cache.dart';
 import 'package:nononsense/core/audio_download.dart';
 import 'package:nononsense/core/jam.dart';
 import 'package:nononsense/core/models.dart';
+import 'package:nononsense/core/playback_log.dart';
 import 'package:nononsense/core/player.dart';
 import 'package:nononsense/core/range_fetcher.dart';
 import 'package:nononsense/core/youtube.dart';
@@ -73,12 +74,14 @@ class FakeAudio extends ja.AudioPlayer {
 /// recorded.
 class AppServer extends http.BaseClient {
   final events = <String>[];
+  final plays = <String>[]; // each /play asked, with its query: "?serve_fresh=true" is a new link asked for
   Map<String, dynamic>? room;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final path = request.url.path;
     if (path.startsWith('/play/')) {
+      plays.add('$path${request.url.hasQuery ? '?${request.url.query}' : ''}');
       return http.StreamedResponse(const Stream.empty(), 302,
           headers: {'location': 'http://audio.test${path.substring('/play'.length)}.m4a'}, request: request);
     }
@@ -112,12 +115,15 @@ void main() {
     Player.autoplay = false;
     audio = FakeAudio();
     dir = Directory.systemTemp.createTempSync('player_recovery');
+    PlaybackLog.folder = dir;
     host = FakeAudioHost();
     // the cache off: copies stream from their address (YouTube's on Windows are still fetched whole)
     fetches = AudioDownloads(cache: AudioCache(dir)..limitMB = 0, fetcher: RangeFetcher(host, retryDelay: Duration.zero));
   });
-  tearDown(() {
+  tearDown(() async {
     Player.loadTimeout = const Duration(seconds: 15);
+    await PlaybackLog.read(); // the last lines are written before the folder goes
+    PlaybackLog.folder = null;
     dir.deleteSync(recursive: true);
   });
 
@@ -174,6 +180,66 @@ void main() {
     expect(link.sent.where((s) => s.contains('"skip"')), isEmpty);
     expect(p.playingListing?.id, 'b');
     jam.leaveLocally();
+  });
+
+  test('a song cut off mid-way is picked up again at the same second from a new link, before any other copy is tried',
+      () async {
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    unawaited(p.play([Track(copy('jiosaavn', 'a'), [copy('jiosaavn', 'a'), copy('jiosaavn', 'b')], choosingVersion: false)]));
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    expect(server.plays, ['/play/jiosaavn/a']);
+
+    // the stream ends at 1:35 of 3:44 (a dropped connection, or a link that stopped working: the phone left the wifi)
+    audio.pos = const Duration(seconds: 95);
+    audio.send(ja.ProcessingState.completed, playing: true);
+    await settle();
+    expect(server.plays, ['/play/jiosaavn/a', '/play/jiosaavn/a?serve_fresh=true'], reason: 'the same copy, a new link');
+    expect(audio.loaded.map((u) => u.path), ['/jiosaavn/a.m4a', '/jiosaavn/a.m4a']);
+    expect(audio.pos, const Duration(seconds: 95), reason: 'carried on from where it stopped, not from 0:00');
+    expect(p.playingListing?.id, 'a');
+    expect(p.message, isNull, reason: 'nothing to say: the song went on');
+
+    // the new link is cut within seconds too: now another copy, still from where the song had got to
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    audio.pos = const Duration(seconds: 100);
+    audio.send(ja.ProcessingState.completed, playing: true);
+    await settle();
+    expect(p.playingListing?.id, 'b');
+    expect(p.message, "That JioSaavn copy didn't load. Playing another JioSaavn copy.");
+    expect(audio.pos, const Duration(seconds: 100), reason: 'the other copy carries on from 1:40, not from the start');
+
+    // and the log says what happened, so a song that stopped on a phone leaves something to read
+    final log = (await PlaybackLog.read()).trimRight().split('\n').map((l) => l.substring(21)).toList();
+    expect(log, [
+      'cut off at 95 s of 224 s: picked up again from a new link  jiosaavn a  “Regardless”',
+      'cut off again at 100 s, near where it was picked up: this copy is given up on  jiosaavn a  “Regardless”',
+      '  → the jiosaavn b copy, from 100 s',
+    ]);
+  });
+
+  test('a song that is cut off again after it had played on for a while is picked up again, not given up on', () async {
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    unawaited(p.play([Track(copy('jiosaavn', 'a'), [copy('jiosaavn', 'a'), copy('jiosaavn', 'b')], choosingVersion: false)]));
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    audio.pos = const Duration(seconds: 40);
+    audio.send(ja.ProcessingState.completed, playing: true);
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    // it played on for 70 seconds, then the connection dropped again: a second blip, not a bad copy
+    audio.pos = const Duration(seconds: 110);
+    audio.send(ja.ProcessingState.completed, playing: true);
+    await settle();
+    expect(p.playingListing?.id, 'a');
+    expect(server.plays.where((x) => x.endsWith('serve_fresh=true')).length, 2);
+    expect(audio.pos, const Duration(seconds: 110));
   });
 
   test('a copy the player never finishes opening counts as one that will not load: the next copy, with a word',

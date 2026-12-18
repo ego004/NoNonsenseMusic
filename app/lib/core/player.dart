@@ -19,6 +19,7 @@ import 'jam.dart';
 import 'models.dart';
 import 'mp4_defrag.dart';
 import 'play_queue.dart';
+import 'playback_log.dart';
 import 'saved.dart';
 import 'youtube.dart';
 
@@ -98,6 +99,11 @@ class Player extends ChangeNotifier implements JamPlayer {
   final _heard = Stopwatch();
   double _heardFrom = 0;
   bool _refetched = false; // this copy's file was already dropped and fetched again once: a second failure moves on
+  // Where the song last stopped short (a stream cut off mid-song), kept for the next copy to carry on from; and where it
+  // was last picked up again from a new link. A song cut again within 10 s of where it was picked up is given up on
+  // (that link or copy is bad); one that played on past that was a second blip, and is picked up again.
+  double? _cutAt;
+  double _pickedUpAt = -1000;
 
   /// [audio] and [fetches]: tests give fakes; the app uses the system's player and the shared cache.
   Player({ja.AudioPlayer? audio, AudioDownloads? fetches})
@@ -568,6 +574,8 @@ class Player extends ChangeNotifier implements JamPlayer {
       ..add(0);
     _reported = false;
     _refetched = false;
+    _cutAt = null;
+    _pickedUpAt = -1000;
     currentId.value = t.id;
     _load(t.listings[0]);
     _announce();
@@ -618,8 +626,10 @@ class Player extends ChangeNotifier implements JamPlayer {
       if (start && !(jam != null && _startPaused)) _play();
     } catch (e) {
       // why a copy did not load (on the Mac preview, YouTube copies fail with -1 "unknown error")
-      debugPrint('copy did not load (${l.source}): ${e is ja.PlayerException ? 'code ${e.code}, ${e.message}' : e}');
+      final why = e is ja.PlayerException ? 'code ${e.code}, ${e.message}' : e;
+      debugPrint('copy did not load (${l.source}): $why');
       if (mine != _loads) return; // an older load's failure says nothing now
+      _log('did not load: $why');
       // a file that will not play is deleted and the song fetched again, once, before any other copy is tried
       if (await _refetch(l, start: start, resumeAt: resumeAt)) return;
       if (mine == _loads) _failed(); // a copy that will not load
@@ -733,6 +743,14 @@ class Player extends ChangeNotifier implements JamPlayer {
     return {?playing, ?next};
   }
 
+  /// One line in the playback log about the copy that is playing.
+  void _log(String what) {
+    final t = current;
+    if (t == null) return;
+    final l = t.listings[_copy.clamp(0, t.listings.length - 1)];
+    PlaybackLog.add('$what  ${l.source} ${l.id}  “${t.title}”');
+  }
+
   /// A copy failed: the next copy at once (and the server told, so its cache fetches a fresh link); after the last
   /// copy, the next song. Three songs in a row that will not play stop the player instead of cycling the queue.
   /// [playing]: the copy was meant to be playing, though the player no longer says so (it "finished" too soon).
@@ -745,8 +763,23 @@ class Player extends ChangeNotifier implements JamPlayer {
       unawaited(_refetch(t.listings[_copy], start: start));
       return;
     }
-    // a YouTube link this device looked up and that would not play: never handed out again
+    // A song that had been playing and stopped short (a dropped connection, a link that stopped working when the phone
+    // left the wifi: YouTube's are tied to the address they were asked from) is picked up again where it stopped, from a
+    // new link, before any copy is blamed. It was the next copy from 0:00, or the next song, with no word (the lo-fi
+    // playlist, 18 Dec). A load that failed has no place to carry on from: its position is 0. Nor has a copy that
+    // jumped to its own end (Windows' player, for a fragmented MP4): that is a bad copy, not a cut.
+    final at = position;
+    final cut = at > 3 && at < duration - 3;
+    if (cut) _cutAt = at;
     final failedCopy = t.listings[_copy];
+    if (cut && at > _pickedUpAt + 10) {
+      _pickedUpAt = at;
+      _log('cut off at ${at.round()} s of ${duration.round()} s: picked up again from a new link');
+      _load(failedCopy, fresh: true, start: start, resumeAt: at);
+      return;
+    }
+    _log(cut ? 'cut off again at ${at.round()} s, near where it was picked up: this copy is given up on' : 'would not play');
+    // a YouTube link this device looked up and that would not play: never handed out again
     if (YouTubeLookup.resolvesOnDevice(failedCopy.source)) YouTubeLookup.instance.forget(failedCopy.id);
     _tried.add(_copy);
     final next = List.generate(t.listings.length, (i) => i).where((i) => !_tried.contains(i)).firstOrNull;
@@ -756,15 +789,17 @@ class Player extends ChangeNotifier implements JamPlayer {
       _tried.add(next);
       _refetched = false;
       // "another" when both copies are from one source: "didn't load. Playing the YouTube Music copy" reads as nonsense
+      PlaybackLog.add('  → the ${t.listings[next].source} ${t.listings[next].id} copy${_cutAt == null ? '' : ', from ${_cutAt!.round()} s'}');
       _show(failed == to ? "That $failed copy didn't load. Playing another $to copy." : "That $failed copy didn't load. Playing the $to copy.");
       // paused by the user and then failing hands over paused; a copy that failed while loading was meant to play
-      _load(t.listings[next], start: start);
+      _load(t.listings[next], start: start, resumeAt: _cutAt);
       return;
     }
     // In a jam a copy failing is this device's alone: the room plays on, and this device waits for the next song
     // (docs/jam.md). A skip here moved the room on for everyone: a member's failure until 12 Oct, the host's until 17 Oct
     if (jam != null) return _show("Couldn't play “${t.title}”. The jam plays on.");
     _failuresInARow++;
+    PlaybackLog.add('  → no copy left: $_failuresInARow song${_failuresInARow == 1 ? '' : 's'} in a row');
     if (_failuresInARow >= 3) {
       _failuresInARow = 0;
       _pause();
