@@ -386,6 +386,7 @@ struct SearchView: View {
         .onChange(of: showsNoResults, initial: true) { _, now in SelfTest.noResultsShowing = now }
         .onChange(of: results.count, initial: true) { _, n in SelfTest.searchResultCount = n; SelfTest.searchTop = results.first?.best }
         .onChange(of: songLines.map(\.text), initial: true) { _, now in SelfTest.searchLines = now }
+        .onChange(of: results.flatMap { $0.listings.map(\.key) }, initial: true) { _, now in SelfTest.searchResultKeys = now }
         .onChange(of: failed, initial: true) { _, now in SelfTest.searchFailed = now }
         .onChange(of: isLoading, initial: true) { _, now in SelfTest.searchBusy = now }
         // a self-test plays the first result exactly as a double-click on its row does

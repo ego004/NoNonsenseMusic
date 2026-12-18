@@ -80,8 +80,13 @@ extension SelfTest {
             // B. nothing playing, songs played before: the Resume card; Jump Back In's More arrow
             var played = false
             if await onOwnTestServer(), let found = try? await API.search("the weeknd"), found.songs.count >= 2 {
-                for song in found.songs.prefix(14) { try? await API.event(song.listings, type: "play", position: 0) }
+                var refused = 0
+                for song in found.songs.prefix(14) {
+                    do { try await API.event(song.listings, type: "play", position: 0) } catch { refused += 1 }
+                }
                 await library.refreshRecent()
+                // what the shelf below is made of (CI, 16 Dec: it held 5 covers where 14 were played)
+                report("homehero: the search found \(found.songs.count) songs, \(refused) of the plays were refused, Recently Played holds \(library.recent.count)")
                 played = !library.recent.isEmpty
             }
             if !played { skip("the Resume card and the More arrow", "no songs the server knows (no internet, or not this test's server)") }

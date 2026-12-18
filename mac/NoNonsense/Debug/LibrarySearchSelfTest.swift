@@ -11,6 +11,8 @@ extension SelfTest {
     private static var startedLibrarySearch = false
     /// What Search's songs show, top to bottom: headings and titles (SearchView sets it); and whether its server failed.
     static var searchLines: [String] = []
+    /// Every copy (listing key) of every song Search shows: a song is listed once when its key appears once.
+    static var searchResultKeys: [String] = []
     /// Search is still waiting for the server: your own songs are on screen before it answers.
     static var searchBusy = false
     static var searchFailed = false
@@ -95,9 +97,11 @@ extension SelfTest {
                 check("…the server says the song is not in it", library.itemIDs(of: song, in: list) == [],
                       "\(String(describing: library.itemIDs(of: song, in: list)))")
                 await library.add(song, to: list)
+                // (a playlist card on Home loads its own songs for the cover, so whether the playlist was downloaded is
+                // not asked here; the Flutter tests count the requests)
                 check("…added: one row, ticked and counted", library.itemIDs(of: song, in: list)?.count == 1
-                      && library.playlists.first { $0.id == list.id }?.songCount == 1 && library.details[list.id] == nil,
-                      "\(library.itemIDs(of: song, in: list)?.count ?? -1) rows")
+                      && library.playlists.first { $0.id == list.id }?.songCount == 1,
+                      "\(library.itemIDs(of: song, in: list)?.count ?? -1) rows, count \(library.playlists.first { $0.id == list.id }?.songCount ?? -1)")
                 await library.add(song, to: list)
                 check("…a second add says it is there already",
                       library.message == "“Zanzibar Lanterns” is already in “\(listName)”", library.message ?? "nil")
@@ -105,7 +109,7 @@ extension SelfTest {
                 let playing = library.playingSource
                 library.playingSource = { "playlist:\(list.id.uuidString)" }
                 await library.add(song, to: list, allowDuplicate: true)
-                check("…added again while that list is playing: it is loaded, for the queue",
+                check("…added again while that list is playing: both rows are there",
                       library.details[list.id]?.items.count == 2, "\(library.details[list.id]?.items.count ?? -1) rows")
                 library.playingSource = playing
             } else {
@@ -118,7 +122,9 @@ extension SelfTest {
             _ = await until(30) { searchLines.first == "In Your Library" && !searchBusy }
             check("Search: In Your Library first, with the liked song (typed “zanzbar”)",
                   searchLines.prefix(2) == ["In Your Library", "Zanzibar Lanterns"], "\(searchLines)")
-            check("…listed once", searchLines.filter { $0 == "Zanzibar Lanterns" }.count == 1, "\(searchLines)")
+            // by its copy, not its title: the sources answer for real here, and another song may share the title
+            check("…listed once", searchResultKeys.filter { $0 == stored.key }.count == 1,
+                  "\(searchResultKeys.filter { $0 == stored.key }.count) times")
             check("…and anything the sources found after it, under Songs",
                   searchLines.count <= 2 || searchLines[2] == "Songs", "\(searchLines)")
             windowShot("librarysearch-search")
