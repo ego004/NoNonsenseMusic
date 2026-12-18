@@ -329,6 +329,8 @@ class Player extends ChangeNotifier implements JamPlayer {
       ..add(i);
     _copy = i;
     _refetched = false;
+    _cutAt = null; // a copy chosen by hand starts its own account: where an earlier copy was cut says nothing of it
+    _pickedUpAt = -1000;
     _load(t.listings[i], start: wasPlaying, resumeAt: at);
     notifyListeners();
   }

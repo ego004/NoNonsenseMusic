@@ -242,6 +242,30 @@ void main() {
     expect(audio.pos, const Duration(seconds: 110));
   });
 
+  test('a copy chosen by hand after a cut is picked up again if it is cut too: the old cut says nothing of it', () async {
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    unawaited(p.play([Track(copy('jiosaavn', 'a'), [copy('jiosaavn', 'a'), copy('jiosaavn', 'b')], choosingVersion: false)]));
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    audio.pos = const Duration(seconds: 95);
+    audio.send(ja.ProcessingState.completed, playing: true); // cut at 1:35: picked up again from a new link
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+
+    p.switchCopy(copy('jiosaavn', 'b')); // Now Playing's source menu, from the same second
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    audio.pos = const Duration(seconds: 100); // 5 s on, the new copy is cut: within 10 s of where the old one was picked up
+    audio.send(ja.ProcessingState.completed, playing: true);
+    await settle();
+    expect(server.plays.last, '/play/jiosaavn/b?serve_fresh=true', reason: 'the chosen copy is picked up again, not blamed');
+    expect(p.playingListing?.id, 'b');
+  });
+
   test('a copy the player never finishes opening counts as one that will not load: the next copy, with a word',
       () async {
     Player.loadTimeout = const Duration(milliseconds: 100);
