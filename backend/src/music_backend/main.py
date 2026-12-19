@@ -550,6 +550,8 @@ async def radio(body: RadioRequest, request: Request,
     source, seed_id = ("ytmusic", video) if video else (body.seed.source, body.seed.source_id)
     exclude = {(ref.source, ref.source_id) for ref in body.exclude}
     exclude |= {(body.seed.source, body.seed.source_id), (source, seed_id)}
+    # the anchors' stations are read while the seed's is, so the mix costs no more time than the slower of them
+    anchor_stations = asyncio.create_task(read_anchor_stations(request, user, seed_id)) if body.skip_recent else None
     try:
         # one extra listing: every station leads with its own seed
         # with a history, the whole station is read: that is where the songs you have not heard lately are
@@ -557,13 +559,55 @@ async def radio(body: RadioRequest, request: Request,
         listings = await SOURCES[source].radio(seed_id, depth)
     except SourceUnavailable as e:
         logger.warning("%s unavailable while seeding radio from %r: %s", source, seed_id, e)
+        if anchor_stations is not None:
+            anchor_stations.cancel()
         raise HTTPException(status_code=502, detail=f"{source} is unavailable right now")
     # a video's id is the same on YouTube and YouTube Music: a song played as either is excluded
-    kept = [l for l in listings if (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude]
-    kept = autoplay.fresh_first(kept, heard)[: body.limit]
-    songs = rank_songs([kept])
+    allowed = lambda l: (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude
+    kept = autoplay.fresh_first([l for l in listings if allowed(l)], heard)
+    origins: dict[tuple[str, str], str] = {}
+    if anchor_stations is not None:     # the same switch as "not what you just heard": autoplay that is about you
+        others = [autoplay.fresh_first([l for l in found if allowed(l) and l.id != video], heard)
+                  for video, found in await anchor_stations]
+        if any(others):
+            mixed = taste.interleave([kept, *others], taste.PATTERN, key = lambda l: (l.source, l.id))
+            kept, origins = [l for _, l in mixed], {(l.source, l.id): "seed" if i == 0 else "anchor" for i, l in mixed}
+    songs = rank_songs([kept[: body.limit]])
     remember_served(request, songs)
+    await note_served(request, user, songs, origins)
     return RadioResponse(songs = songs)
+
+
+async def read_anchor_stations(request: Request, user: User, seed_id: str) -> list[tuple[str, list[Listing]]]:
+    """The stations of songs this person has lately finished or liked (services/taste.py), as (video, songs). Nothing to go
+    on, a song with no video, or a station that cannot be read, leaves fewer or none: never an error, since it is a
+    bonus on the seed's station."""
+    try:
+        async with request.app.state.pool.connection() as conn:
+            videos = taste.choose(await taste.anchors(conn, user.id, {seed_id}), taste.ANCHORS)
+
+        async def read(video: str) -> tuple[str, list[Listing]]:
+            try:
+                return video, await ytmusic.radio(video, taste.ANCHOR_DEPTH)
+            except Exception as e:
+                logger.warning("autoplay: anchor station %r unavailable: %s", video, e)
+                return video, []
+
+        return list(await asyncio.gather(*(read(v) for v in videos)))
+    except Exception as e:
+        logger.warning("autoplay: no anchors this time: %s", e)
+        return []
+
+
+async def note_served(request: Request, user: User, songs: list[Song], origins: dict[tuple[str, str], str]) -> None:
+    """Keep what autoplay gave and where each song came from, to judge the mix by (taste.outcomes). Never fails autoplay."""
+    try:
+        given = [(next((origins[(l.source, l.id)] for l in song.listings if (l.source, l.id) in origins), "seed"),
+                  [f"{l.source}:{l.id}" for l in song.listings]) for song in songs]
+        async with request.app.state.pool.connection() as conn:
+            await taste.record_served(conn, user.id, given)
+    except Exception as e:
+        logger.warning("autoplay: could not record what was given: %s", e)
 
 
 # ---------- library ----------
@@ -894,50 +938,6 @@ async def get_friends(request: Request,
         return await friends.list_friends(conn, user.id)
 
 
-@app.delete("/friends/{friend_id}", status_code=204)
-async def remove_friend(friend_id: UUID, request: Request,
-                        user: Annotated[User, Depends(per_account("friends"))]) -> None:
-    """Remove a friend. 404 if you are not friends."""
-    async with request.app.state.pool.connection() as conn:
-        await friends.remove_friend(conn, user.id, friend_id)
-
-
-# ---------- notifications (FRIENDS-1 Phase 2) ----------
-
-@app.post("/ws-ticket")
-async def ws_ticket(request: Request,
-                    user: Annotated[User, Depends(per_account("notifications"))]) -> WSTicket:
-    """Trade your JWT for a single-use 30-second ticket for the WebSocket handshake.
-
-    The JWT never appears in a URL (access logs, proxies, browser history).
-    """
-    ticket = request.app.state.hub.issue_ticket(user.id, ttl_seconds=30)
-    return WSTicket(ticket=ticket, expires_in=30)
-
-
-@app.websocket("/ws/notifications")
-async def ws_notifications(websocket: WebSocket, ticket: str = Query(...)) -> None:
-    """Real-time notification push. Authenticated by a single-use ticket from POST /ws-ticket.
-
-    On connect: sends {"type":"connected","unread":N} so the client knows it is live and can
-    fetch its catch-up page. Then stays open until the client disconnects or the 30s heartbeat
-    window passes with no message (a dead mobile connection).
-    """
-    hub = websocket.app.state.hub
-    user_id = hub.redeem_ticket(ticket)
-    if user_id is None:
-        await websocket.close(code=4401, reason="invalid or expired ticket")
-        return
-    await websocket.accept()
-    if not hub.register(user_id, websocket):
-        await websocket.close(code=4429, reason="too many open connections")
-        return
-    try:
-        async with websocket.app.state.pool.connection() as conn:
-            unread = await notifications.unread_count(conn, user_id)
-        await websocket.send_json({"type": "connected", "unread": unread})
-        while True:
-            # heartbeat: a message from the client every ~25s keeps this from timing out;
 @app.get("/friends/activity")
 async def get_friends_activity(request: Request,
                                user: Annotated[User, Depends(per_account("activity"))]) -> list[FriendActivity]:
@@ -947,14 +947,14 @@ async def get_friends_activity(request: Request,
         return await profile.activity(conn, user.id)
 
 
-            # if the socket dies silently (mobile network change), receive_text raises or times out
-            msg = await asyncio.wait_for(websocket.receive_text(), timeout=30)
-            # the only client message we care about is a ping; anything else is ignored
-            if msg == "ping":
-                await websocket.send_json({"type": "pong"})
-    except (asyncio.TimeoutError, WebSocketDisconnect):
-        pass
-    except Exception:
+@app.delete("/friends/{friend_id}", status_code=204)
+async def remove_friend(friend_id: UUID, request: Request,
+                        user: Annotated[User, Depends(per_account("friends"))]) -> None:
+    """Remove a friend. 404 if you are not friends."""
+    async with request.app.state.pool.connection() as conn:
+        await friends.remove_friend(conn, user.id, friend_id)
+
+
 # ---------- profile: colour, picture, sharing (19 Dec 2026) ----------
 
 @app.get("/profile")
@@ -1021,6 +1021,50 @@ async def get_avatar(user_id: UUID, request: Request, user: Annotated[User, Depe
     return Response(content=bytes(found["image"]), media_type=found["content_type"], headers=headers)
 
 
+# ---------- notifications (FRIENDS-1 Phase 2) ----------
+
+@app.post("/ws-ticket")
+async def ws_ticket(request: Request,
+                    user: Annotated[User, Depends(per_account("notifications"))]) -> WSTicket:
+    """Trade your JWT for a single-use 30-second ticket for the WebSocket handshake.
+
+    The JWT never appears in a URL (access logs, proxies, browser history).
+    """
+    ticket = request.app.state.hub.issue_ticket(user.id, ttl_seconds=30)
+    return WSTicket(ticket=ticket, expires_in=30)
+
+
+@app.websocket("/ws/notifications")
+async def ws_notifications(websocket: WebSocket, ticket: str = Query(...)) -> None:
+    """Real-time notification push. Authenticated by a single-use ticket from POST /ws-ticket.
+
+    On connect: sends {"type":"connected","unread":N} so the client knows it is live and can
+    fetch its catch-up page. Then stays open until the client disconnects or the 30s heartbeat
+    window passes with no message (a dead mobile connection).
+    """
+    hub = websocket.app.state.hub
+    user_id = hub.redeem_ticket(ticket)
+    if user_id is None:
+        await websocket.close(code=4401, reason="invalid or expired ticket")
+        return
+    await websocket.accept()
+    if not hub.register(user_id, websocket):
+        await websocket.close(code=4429, reason="too many open connections")
+        return
+    try:
+        async with websocket.app.state.pool.connection() as conn:
+            unread = await notifications.unread_count(conn, user_id)
+        await websocket.send_json({"type": "connected", "unread": unread})
+        while True:
+            # heartbeat: a message from the client every ~25s keeps this from timing out;
+            # if the socket dies silently (mobile network change), receive_text raises or times out
+            msg = await asyncio.wait_for(websocket.receive_text(), timeout=30)
+            # the only client message we care about is a ping; anything else is ignored
+            if msg == "ping":
+                await websocket.send_json({"type": "pong"})
+    except (asyncio.TimeoutError, WebSocketDisconnect):
+        pass
+    except Exception:
         logger.debug("ws/notifications for %s closed with an error", user_id, exc_info=True)
     finally:
         hub.unregister(user_id, websocket)
