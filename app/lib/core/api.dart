@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -58,6 +59,26 @@ class Api {
   /// A GET from another file's API calls (friends, jams): the same token, timeout and errors as every other call.
   static Future<dynamic> getJson(String path, [Map<String, String>? query]) =>
       _get(path, query);
+
+  /// A GET whose answer is a file (a friend's picture): its bytes, with the same token, timeout and errors.
+  static Future<Uint8List> getBytes(String path, [Map<String, String>? query]) async {
+    final sent = token;
+    final r = await client.get(_u(path, query), headers: _auth(sent)).timeout(const Duration(seconds: 20));
+    if (r.statusCode != 200) _fail(r, sent);
+    return r.bodyBytes;
+  }
+
+  /// A PUT of a file (your picture): [bytes] as they are, answered with the server's JSON.
+  static Future<dynamic> putBytes(String path, Uint8List bytes, String contentType) async {
+    final sent = token;
+    final req = http.Request('PUT', _u(path))
+      ..headers['content-type'] = contentType
+      ..headers.addAll(_auth(sent))
+      ..bodyBytes = bytes;
+    final r = await http.Response.fromStream(await client.send(req).timeout(const Duration(seconds: 30)));
+    if (r.statusCode >= 300) _fail(r, sent);
+    return r.body.isEmpty ? null : jsonDecode(utf8.decode(r.bodyBytes));
+  }
 
   /// A POST, PUT, PATCH or DELETE from another file's API calls; `null` for an empty answer (204).
   static Future<dynamic> sendJson(

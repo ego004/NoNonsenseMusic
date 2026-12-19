@@ -38,6 +38,10 @@ LIMITS: dict[str, tuple[int, int]] = {
     "play": (120, 60),
     "play_fresh": (20, 60),             # /play?serve_fresh=true: always asks the source, never the cache
     "friends": (30, 60),
+    "profile": (30, 60),                # GET and PATCH /profile
+    "avatar": (6, 60),                  # PUT /profile/avatar: a picture is changed a few times, not a few times a minute
+    "avatar_view": (120, 60),           # GET /avatars/{id}: a friends list draws every face at once
+    "activity": (60, 60),               # GET /friends/activity: the Friends screen asks while it is open
     "friend_request": (20, 60),
     "notifications": (60, 60),          # /ws-ticket: caps how fast tickets can be minted
     "album": (60, 60),                  # GET /album: each one asks a source for a full track list

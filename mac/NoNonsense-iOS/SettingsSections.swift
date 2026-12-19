@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 /// Settings › Lyrics: when the app asks the server for them, what they are translated into, and the experimental Genius
@@ -92,6 +93,9 @@ struct AccountDetailsSection: View {
     @State private var askingPassword = false
     @State private var password = ""
     @State private var newCodes: [String]?
+    @State private var chosen: PhotosPickerItem?
+    @State private var workingOnPicture = false
+    private var social: Social { .shared }
 
     var body: some View {
         Section {
@@ -131,6 +135,48 @@ struct AccountDetailsSection: View {
         } header: {
             Text("You")
         }
+        if let me = account.user {
+            Section {
+                HStack(spacing: 14) {
+                    Avatar(name: me.username, size: 56, userID: me.id, version: social.profile?.avatarVersion)
+                    PhotosPicker(selection: $chosen, matching: .images) { Text(workingOnPicture ? "Saving…" : "Choose Photo") }
+                        .disabled(workingOnPicture || social.profile == nil)
+                    Spacer(minLength: 0)
+                    if social.profile?.avatarVersion != nil {
+                        Button("Remove", role: .destructive) { Task { await change { await social.removePicture() } } }
+                            .disabled(workingOnPicture)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                Toggle("Let friends see what I'm listening to", isOn: Binding(
+                    get: { social.profile?.shareActivity ?? true },
+                    set: { share in Task { if let problem = await social.setShareActivity(share) { library.notify(problem, symbol: "exclamationmark.triangle.fill") } } }))
+                    .disabled(social.profile == nil)
+            } header: {
+                Text("Profile")
+            } footer: {
+                Text("Friends see your photo beside your name. With the switch off they see neither the song you are playing nor the last one you played.")
+            }
+            .onChange(of: chosen) { _, item in
+                guard let item else { return }
+                chosen = nil
+                Task {
+                    await change {
+                        guard let data = try? await item.loadTransferable(type: Data.self),
+                              let made = await Task.detached(priority: .userInitiated, operation: { AvatarMaker.squareJPEG(from: data) }).value
+                        else { return "That file could not be read as a picture." }
+                        return await social.setPicture(made)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs a change to the picture with "Saving…" showing, and says why when it fails.
+    private func change(_ change: () async -> String?) async {
+        workingOnPicture = true
+        if let problem = await change() { library.notify(problem, symbol: "exclamationmark.triangle.fill") }
+        workingOnPicture = false
     }
 }
 

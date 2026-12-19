@@ -7,8 +7,9 @@ nonisolated struct Friend: Codable, Hashable, Identifiable, Sendable {
     let userID: UUID
     let username: String
     let since: String                    // ISO 8601: when the friendship began, or when the request was sent
+    var avatarVersion: Int? = nil        // the version of their picture, in its address; nil: none (and in request lists)
     var id: UUID { userID }
-    enum CodingKeys: String, CodingKey { case username, since; case userID = "user_id" }
+    enum CodingKeys: String, CodingKey { case username, since; case userID = "user_id"; case avatarVersion = "avatar_version" }
 }
 
 nonisolated struct FriendRequests: Codable, Sendable {
@@ -105,6 +106,12 @@ final class Social {
     private(set) var outgoing: [Friend] = []
     private(set) var notifications: [AppNotification] = []
     private(set) var unread = 0
+    /// What friends who share it are playing, live ones first.
+    private(set) var activity: [FriendActivity] = []
+    /// Your picture and whether friends see what you play; nil until the server has answered once.
+    private(set) var profile: MyProfile?
+    /// Changes to the profile made on screen that the server has not answered: a profile fetched meanwhile would undo them.
+    @ObservationIgnored private var profileEdits = 0
 
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
@@ -114,6 +121,7 @@ final class Social {
         guard loop == nil else { return }
         loop = Task { [weak self] in
             await self?.refresh()
+            await self?.refreshActivity()
             await self?.listen()
         }
     }
@@ -125,13 +133,17 @@ final class Social {
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         friends = []; incoming = []; outgoing = []; notifications = []; unread = 0
+        activity = []; profile = nil
+        AvatarImages.shared.forget()
     }
 
     func refresh() async {
         async let f = try? API.friends()
         async let r = try? API.friendRequests()
         async let n = try? API.notifications()
-        let (friendList, requests, reply) = await (f, r, n)
+        async let p = try? API.myProfile()
+        let (friendList, requests, reply, mine) = await (f, r, n, p)
+        if let mine, mine != profile, profileEdits == 0 { profile = mine }
         if let friendList, friendList != friends { friends = friendList }
         if let requests {
             if requests.incoming != incoming { incoming = requests.incoming }
@@ -140,6 +152,44 @@ final class Social {
         if let reply {
             if reply.notifications != notifications { notifications = reply.notifications }
             if reply.unreadCount != unread { unread = reply.unreadCount }
+        }
+    }
+
+    /// What friends are playing. The Friends screen asks again every half minute while it is open; a feed that cannot be
+    /// loaded stays as it is.
+    func refreshActivity() async {
+        guard let found = try? await API.friendActivity(), found != activity else { return }
+        activity = found
+    }
+
+    /// Friends see what you play, or not. Changes at once; nil, or why the server refused (it then changes back).
+    func setShareActivity(_ share: Bool) async -> String? {
+        await editProfile({ $0.shareActivity = share }) { try await API.setShareActivity(share) }
+    }
+
+    /// Sets your picture from bytes made by `AvatarMaker`. nil, or the server's reason.
+    func setPicture(_ bytes: Data, contentType: String = "image/jpeg") async -> String? {
+        await editProfile({ _ in }) { try await API.setAvatar(bytes, contentType: contentType) }
+    }
+
+    /// Takes your picture down: your initial shows again at once. nil, or the server's reason.
+    func removePicture() async -> String? {
+        await editProfile({ $0.avatarVersion = nil }) { try await API.removeAvatar(); return nil }
+    }
+
+    private func editProfile(_ change: (inout MyProfile) -> Void, send: () async throws -> MyProfile?) async -> String? {
+        guard let before = profile else { return "Your profile has not loaded yet." }
+        profileEdits += 1
+        defer { profileEdits -= 1 }
+        var after = before
+        change(&after)
+        profile = after
+        do {
+            if let answer = try await send() { profile = answer }
+            return nil
+        } catch {
+            profile = before
+            return error.localizedDescription
         }
     }
 

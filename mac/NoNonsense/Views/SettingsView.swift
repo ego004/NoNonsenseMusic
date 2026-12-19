@@ -831,8 +831,30 @@ private struct AccountSettings: View {
     @State private var codesLeft: Int?
     @State private var askingPassword = false
     @State private var newCodes: [String]?
+    @State private var choosingPicture = false
+    @State private var workingOnPicture = false
+    @State private var pictureProblem: String?
+    private var social: Social { .shared }
 
     private var signedIn: Bool { account.state == .signedIn }
+
+    /// Runs a change to the picture with "Saving…" showing, and shows the reason when it fails.
+    private func changePicture(_ change: () async -> String?) async {
+        workingOnPicture = true
+        pictureProblem = nil
+        pictureProblem = await change()
+        workingOnPicture = false
+    }
+
+    /// The chosen file made into a small square, and sent. nil, or why not.
+    private func choosePicture(_ url: URL) async -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url),
+              let made = await Task.detached(priority: .userInitiated, operation: { AvatarMaker.squareJPEG(from: data) }).value
+        else { return "That file could not be read as a picture." }
+        return await social.setPicture(made)
+    }
 
     var body: some View {
         Form {
@@ -846,6 +868,33 @@ private struct AccountSettings: View {
                     .disabled(!signedIn)
                 if let deviceProblem {
                     Text(deviceProblem).foregroundStyle(.red)
+                }
+            }
+            if let me = account.user {
+                Section {
+                    HStack(spacing: 14) {
+                        Avatar(name: me.username, size: 56, userID: me.id, version: social.profile?.avatarVersion)
+                        Button(workingOnPicture ? "Saving…" : "Choose Photo…") { choosingPicture = true }
+                            .disabled(workingOnPicture || social.profile == nil)
+                        if social.profile?.avatarVersion != nil {
+                            Button("Remove Photo") { Task { await changePicture { await social.removePicture() } } }
+                                .disabled(workingOnPicture)
+                        }
+                    }
+                    if let pictureProblem { Text(pictureProblem).foregroundStyle(.red) }
+                    Toggle("Let friends see what I'm listening to", isOn: Binding(
+                        get: { social.profile?.shareActivity ?? true },
+                        set: { share in Task { if let problem = await social.setShareActivity(share) { pictureProblem = problem } } }))
+                        .disabled(social.profile == nil)
+                } header: {
+                    Text("Profile")
+                } footer: {
+                    Text("Friends see your photo beside your name. With the switch off they see neither the song you are playing nor the last one you played.")
+                        .foregroundStyle(.secondary)
+                }
+                .fileImporter(isPresented: $choosingPicture, allowedContentTypes: [.image]) { result in
+                    guard case .success(let url) = result else { return }
+                    Task { await changePicture { await choosePicture(url) } }
                 }
             }
             Section {

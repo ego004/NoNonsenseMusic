@@ -6,25 +6,113 @@ import 'package:flutter/foundation.dart';
 
 import 'api.dart';
 import 'live_socket.dart';
+import 'models.dart';
 
-/// A person in the friends lists (`{user_id, username, since}`): a friend, or the other side of a request.
+/// A person in the friends lists (`{user_id, username, since, avatar_version}`): a friend, or the other side of a request.
 @immutable
 class Friend {
-  const Friend(this.userId, this.username, this.since);
+  const Friend(this.userId, this.username, this.since, {this.avatarVersion});
 
   final String userId, username;
 
   /// ISO 8601: when the friendship began, or when the request was sent.
   final String since;
 
-  factory Friend.fromJson(Map<String, dynamic> j) =>
-      Friend(j['user_id'] as String, j['username'] as String, (j['since'] as String?) ?? '');
+  /// The version of their picture, which is in its address; null when they have none (and in request lists: a picture is
+  /// for friends). It changes with the picture, so a list that holds it redraws when a friend changes theirs.
+  final int? avatarVersion;
+
+  factory Friend.fromJson(Map<String, dynamic> j) => Friend(
+      j['user_id'] as String, j['username'] as String, (j['since'] as String?) ?? '',
+      avatarVersion: (j['avatar_version'] as num?)?.toInt());
 
   @override
   bool operator ==(Object other) =>
-      other is Friend && other.userId == userId && other.username == username && other.since == since;
+      other is Friend &&
+      other.userId == userId &&
+      other.username == username &&
+      other.since == since &&
+      other.avatarVersion == avatarVersion;
   @override
-  int get hashCode => Object.hash(userId, username, since);
+  int get hashCode => Object.hash(userId, username, since, avatarVersion);
+}
+
+/// What a friend is playing, or last played (`GET /friends/activity`): [live] while their song is still playing.
+@immutable
+class FriendActivity {
+  const FriendActivity(
+      {required this.userId, required this.username, required this.avatarVersion, required this.song, required this.at, required this.live});
+
+  final String userId, username;
+  final int? avatarVersion;
+  final LibrarySong song;
+
+  /// ISO 8601: when they started it.
+  final String at;
+  final bool live;
+
+  /// Reads one entry, or null when it cannot be read: one odd entry does not hide the rest of the feed.
+  static FriendActivity? tryParse(Object? json) {
+    try {
+      final j = json as Map<String, dynamic>;
+      return FriendActivity(
+        userId: j['user_id'] as String,
+        username: j['username'] as String,
+        avatarVersion: (j['avatar_version'] as num?)?.toInt(),
+        song: LibrarySong.fromJson(j['song'] as Map<String, dynamic>),
+        at: j['at'] as String,
+        live: j['live'] as bool? ?? false,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is FriendActivity &&
+      other.userId == userId &&
+      other.username == username &&
+      other.avatarVersion == avatarVersion &&
+      other.song.songId == song.songId &&
+      other.at == at &&
+      other.live == live;
+  @override
+  int get hashCode => Object.hash(userId, username, avatarVersion, song.songId, at, live);
+}
+
+/// You, as your friends see you (`GET /profile`): your picture's version, and whether friends see what you play.
+@immutable
+class MyProfile {
+  const MyProfile({required this.avatarVersion, required this.shareActivity});
+  final int? avatarVersion;
+  final bool shareActivity;
+
+  factory MyProfile.fromJson(Map<String, dynamic> j) =>
+      MyProfile(avatarVersion: (j['avatar_version'] as num?)?.toInt(), shareActivity: j['share_activity'] as bool? ?? true);
+
+  MyProfile copyWith({int? avatarVersion, bool clearPicture = false, bool? shareActivity}) => MyProfile(
+      avatarVersion: clearPicture ? null : (avatarVersion ?? this.avatarVersion), shareActivity: shareActivity ?? this.shareActivity);
+
+  @override
+  bool operator ==(Object other) =>
+      other is MyProfile && other.avatarVersion == avatarVersion && other.shareActivity == shareActivity;
+  @override
+  int get hashCode => Object.hash(avatarVersion, shareActivity);
+}
+
+/// How long ago [iso] was, in the words a person uses: "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago",
+/// then the date. '' when it cannot be read.
+String agoText(String iso, {DateTime? now}) {
+  final t = DateTime.tryParse(iso);
+  if (t == null) return '';
+  final age = (now ?? DateTime.now().toUtc()).difference(t.toUtc());
+  if (age.inMinutes < 1) return 'just now';
+  if (age.inMinutes < 60) return '${age.inMinutes} min ago';
+  if (age.inHours < 24) return '${age.inHours} h ago';
+  if (age.inDays == 1) return 'yesterday';
+  if (age.inDays < 7) return '${age.inDays} days ago';
+  return shortDay(iso);
 }
 
 /// One notification. [payload] holds the names and ids its kind needs (`from_username`, `playlist_id`, …).
@@ -134,6 +222,12 @@ class Social extends ChangeNotifier {
   List<AppNotification> notifications = const [];
   int unread = 0;
 
+  /// What friends who share it are playing, live ones first (the server's order).
+  List<FriendActivity> activity = const [];
+
+  /// Your picture and whether friends see what you play; null until the server has answered once.
+  MyProfile? profile;
+
   LiveSocket? _socket;
 
   /// Changes with sign-out: an answer to a request made before it is dropped.
@@ -149,6 +243,7 @@ class Social extends ChangeNotifier {
   void start() {
     if (_socket != null) return;
     unawaited(refresh());
+    unawaited(refreshActivity());
     _socket = LiveSocket(path: 'ws/notifications', onMessage: handle, connect: _connect)..start();
   }
 
@@ -160,6 +255,8 @@ class Social extends ChangeNotifier {
     _socket = null;
     friends = incoming = outgoing = const [];
     notifications = const [];
+    activity = const [];
+    profile = null;
     unread = 0;
     notifyListeners();
   }
@@ -175,13 +272,18 @@ class Social extends ChangeNotifier {
       }
     }
 
-    final (list, requests, reply) = await (
+    final (list, requests, reply, mine) = await (
       tryLoad(() async => [for (final f in await Api.getJson('friends') as List) Friend.fromJson(f as Map<String, dynamic>)]),
       tryLoad(() async => await Api.getJson('friends/requests') as Map<String, dynamic>),
       tryLoad(() async => await Api.getJson('notifications', {'limit': '50'}) as Map<String, dynamic>),
+      tryLoad(() async => MyProfile.fromJson(await Api.getJson('profile') as Map<String, dynamic>)),
     ).wait;
     if (account != _account) return;
     var changed = false;
+    if (mine != null && mine != profile && _profileEdits == 0) {
+      profile = mine;
+      changed = true;
+    }
     final peopleCurrent = people == _peopleEdits;
     if (peopleCurrent && list != null && !listEquals(list, friends)) {
       friends = list;
@@ -214,6 +316,58 @@ class Social extends ChangeNotifier {
     }
     if (changed) notifyListeners();
   }
+
+  /// Loads what friends are playing. The Friends screen asks again every half minute while it is open; a feed that
+  /// cannot be loaded stays as it is.
+  Future<void> refreshActivity() async {
+    final account = _account;
+    final List<FriendActivity> found;
+    try {
+      final raw = await Api.getJson('friends/activity') as List;
+      found = [for (final e in raw) ?FriendActivity.tryParse(e)];
+    } catch (_) {
+      return;
+    }
+    if (account != _account || listEquals(found, activity)) return;
+    activity = found;
+    notifyListeners();
+  }
+
+  /// Changes made to your profile on screen that the server has not answered yet: a profile fetched meanwhile is not
+  /// shown, since it would undo the change.
+  int _profileEdits = 0;
+
+  Future<String?> _editProfile(MyProfile Function(MyProfile) change, Future<Object?> Function() send) async {
+    final before = profile;
+    if (before == null) return 'Your profile has not loaded yet.';
+    _profileEdits++;
+    profile = change(before);
+    notifyListeners();
+    final account = _account;
+    String? problem;
+    try {
+      final answer = await send();
+      if (account == _account && answer is Map<String, dynamic>) profile = MyProfile.fromJson(answer);
+    } catch (e) {
+      problem = _why(e);
+      if (account == _account) profile = before;
+    }
+    _profileEdits--;
+    if (account == _account) notifyListeners();
+    return problem;
+  }
+
+  /// Friends see what you play, or not. Changes at once; returns null, or why the server refused (it then changes back).
+  Future<String?> setShareActivity(bool share) =>
+      _editProfile((p) => p.copyWith(shareActivity: share), () => Api.sendJson('PATCH', 'profile', {'share_activity': share}));
+
+  /// Sets your picture from [png] bytes already shrunk (squarePng). Returns null, or the server's reason.
+  Future<String?> setPicture(Uint8List png) =>
+      _editProfile((p) => p, () => Api.putBytes('profile/avatar', png, 'image/png'));
+
+  /// Takes your picture down: your initial shows again at once. Returns null, or the server's reason.
+  Future<String?> removePicture() =>
+      _editProfile((p) => p.copyWith(clearPicture: true), () => Api.sendJson('DELETE', 'profile/avatar'));
 
   String _why(Object e) => e is ApiError ? e.toString() : "Can't connect to the server.";
 

@@ -12,6 +12,7 @@ import '../core/settings.dart';
 import '../core/translation.dart';
 import 'account_settings.dart';
 import 'layout.dart';
+import 'profile_settings.dart';
 import 'redesign.dart';
 import 'scope.dart';
 import 'storage_settings.dart';
@@ -57,6 +58,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const Expanded(child: Text('Username')),
           Flexible(child: Text(s.auth.user?.username ?? 'Not signed in', maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant))),
         ]),
+        if (s.auth.user != null) ProfileSettings(name: s.auth.user!.username, userId: s.auth.user!.id),
         const SizedBox(height: 12),
         ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 480),

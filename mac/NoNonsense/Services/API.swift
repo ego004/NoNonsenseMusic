@@ -483,6 +483,24 @@ enum API {
         try check(response, data: data)
     }
 
+    /// A PUT of a file (your picture): the bytes as they are, answered with JSON.
+    static func putBytes<T: Decodable & Sendable>(_ path: String, bytes: Data, contentType: String) async throws -> T {
+        var request = URLRequest(url: baseURL.appending(path: path))
+        request.httpMethod = "PUT"
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.httpBody = bytes
+        let (data, response) = try await perform(request)
+        try check(response, data: data)
+        return try await decoded(T.self, from: data)
+    }
+
+    /// A GET whose answer is a file (a friend's picture): its bytes, or nil for any other answer or no answer.
+    static func getBytes(_ url: URL) async -> Data? {
+        guard let (data, response) = try? await perform(URLRequest(url: url)),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
     /// A POST with no body that answers JSON.
     static func post<T: Decodable & Sendable>(_ path: String) async throws -> T {
         var request = URLRequest(url: baseURL.appending(path: path))

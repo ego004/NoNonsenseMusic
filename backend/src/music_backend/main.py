@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from psycopg import errors
 
 from music_backend.core import db, ratelimit
-from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import
+from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import, avatar, profile, taste
 from music_backend.services.matching import (rank_songs, merge_youtube, rank_albums, rank_artists, artists_by_name, by_relevance,
                                              coverage, artists_match, library_first)
 from music_backend.models import (SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, Listing, SearchResponse,
@@ -22,7 +22,7 @@ from music_backend.models import (SpotifyImportRequest, SpotifyImportStatus, Eve
                                   LyricsRequest, LyricsResponse, Session, SignInRequest, SignUpRequest, User,
                                   PlaylistUpdate, ShareRequest, DeviceNameRequest, Member, GeniusRequest,
                                   RecoverRequest, PasswordRequest, RecoveryCodes, RecoveryCodesLeft,
-                                  GeniusResponse, FriendUser, FriendRequests, RespondRequest, FriendRequest,
+                                  GeniusResponse, FriendUser, FriendRequests, RespondRequest, FriendRequest, FriendActivity, Profile, ProfileChange,
                                   NotificationsResponse, WSTicket, MarkReadResponse,
                                   AlbumRef, ArtistRef, AlbumDetail, ArtistDetail, PinAlbumRequest,
                                   JamCreateRequest, JamJoinRequest, JamInviteRequest, JamHostRequest, JamCommand, JamState,
@@ -938,6 +938,15 @@ async def ws_notifications(websocket: WebSocket, ticket: str = Query(...)) -> No
         await websocket.send_json({"type": "connected", "unread": unread})
         while True:
             # heartbeat: a message from the client every ~25s keeps this from timing out;
+@app.get("/friends/activity")
+async def get_friends_activity(request: Request,
+                               user: Annotated[User, Depends(per_account("activity"))]) -> list[FriendActivity]:
+    """What your friends last played, those playing now first (services/profile.py). Friends who turned sharing off, or
+    who have played nothing, are not in it."""
+    async with request.app.state.pool.connection() as conn:
+        return await profile.activity(conn, user.id)
+
+
             # if the socket dies silently (mobile network change), receive_text raises or times out
             msg = await asyncio.wait_for(websocket.receive_text(), timeout=30)
             # the only client message we care about is a ping; anything else is ignored
@@ -946,6 +955,72 @@ async def ws_notifications(websocket: WebSocket, ticket: str = Query(...)) -> No
     except (asyncio.TimeoutError, WebSocketDisconnect):
         pass
     except Exception:
+# ---------- profile: colour, picture, sharing (19 Dec 2026) ----------
+
+@app.get("/profile")
+async def get_my_profile(request: Request, user: Annotated[User, Depends(per_account("profile"))]) -> Profile:
+    """You, as your friends see you: your picture's version, and whether friends see what you play."""
+    async with request.app.state.pool.connection() as conn:
+        return await profile.get_profile(conn, user.id)
+
+
+@app.patch("/profile")
+async def change_my_profile(body: ProfileChange, request: Request,
+                            user: Annotated[User, Depends(per_account("profile"))]) -> Profile:
+    """Turn sharing what you play on or off. Off hides you from friends' activity at once; friends stay friends."""
+    async with request.app.state.pool.connection() as conn:
+        await profile.set_share_activity(conn, user.id, body.share_activity)
+        return await profile.get_profile(conn, user.id)
+
+
+@app.put("/profile/avatar")
+async def set_my_avatar(request: Request, user: Annotated[User, Depends(per_account("avatar"))]) -> Profile:
+    """Your picture: the body is a JPEG or a PNG, 32 to 512 pixels on a side, up to 150 KB (the app shrinks it first).
+    Kept without what a photo carries besides its pixels (where it was taken, the camera): services/avatar.py. 400 with
+    the reason when it is not a picture, 413 too big, 415 not a JPEG or a PNG."""
+    if int(request.headers.get("content-length") or 0) > avatar.MAX_BYTES:
+        raise HTTPException(status_code=413, detail="The picture is too big: the app should shrink it first.")
+    data = bytearray()
+    async for chunk in request.stream():                         # never more in memory than the limit allows
+        data += chunk
+        if len(data) > avatar.MAX_BYTES:
+            raise HTTPException(status_code=413, detail="The picture is too big: the app should shrink it first.")
+    try:
+        if not data:
+            raise avatar.BadImage("No picture was sent.")
+        image, content_type = avatar.clean(bytes(data))
+    except avatar.UnknownKind as e:
+        raise HTTPException(status_code=415, detail=str(e))
+    except avatar.BadImage as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    async with request.app.state.pool.connection() as conn:
+        await profile.set_avatar(conn, user.id, image, content_type)
+        return await profile.get_profile(conn, user.id)
+
+
+@app.delete("/profile/avatar", status_code=204)
+async def delete_my_avatar(request: Request, user: Annotated[User, Depends(per_account("avatar"))]) -> None:
+    """Take your picture down: friends see your initial again. 204 even when there was none."""
+    async with request.app.state.pool.connection() as conn:
+        await profile.delete_avatar(conn, user.id)
+
+
+@app.get("/avatars/{user_id}")
+async def get_avatar(user_id: UUID, request: Request, user: Annotated[User, Depends(per_account("avatar_view"))]) -> Response:
+    """A picture: yours or a friend's. 404 for anyone else's and for a person with none: the same answer, so it tells a
+    stranger nothing. The address carries the picture's version (?v=), which changes with the picture, so it is cached
+    for good by whoever asks (private: not by anything between)."""
+    async with request.app.state.pool.connection() as conn:
+        found = await profile.avatar_for(conn, user.id, user_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="No picture")
+    headers = {"ETag": f'"{found["version"]}"', "Cache-Control": "private, max-age=31536000, immutable",
+               "X-Content-Type-Options": "nosniff"}
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return Response(content=bytes(found["image"]), media_type=found["content_type"], headers=headers)
+
+
         logger.debug("ws/notifications for %s closed with an error", user_id, exc_info=True)
     finally:
         hub.unregister(user_id, websocket)

@@ -175,11 +175,12 @@ async def list_friends(conn: AsyncConnection, user_id: UUID) -> list[FriendUser]
                  UNION ALL
                  SELECT user_a_id AS friend_id, friends_since FROM friends WHERE user_b_id = %s
                )
-               SELECT u.id AS user_id, u.username, m.friends_since AS since
-                 FROM mine m JOIN users u ON u.id = m.friend_id
+               SELECT u.id AS user_id, u.username, m.friends_since AS since, a.version AS avatar_version
+                 FROM mine m JOIN users u ON u.id = m.friend_id LEFT JOIN avatars a ON a.user_id = u.id
                 ORDER BY u.username""",
         [user_id, user_id])).fetchall()
-    return [FriendUser(user_id=r["user_id"], username=r["username"], since=r["since"]) for r in rows]
+    return [FriendUser(user_id=r["user_id"], username=r["username"], since=r["since"],
+                       avatar_version=r["avatar_version"]) for r in rows]
 
 
 async def remove_friend(conn: AsyncConnection, user_id: UUID, friend_id: UUID) -> None:

@@ -1,7 +1,13 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
+import '../core/avatar_image.dart';
+import '../core/models.dart';
 import '../core/social.dart';
+import 'scope.dart';
 import 'glass_menu.dart';
 import 'layout.dart';
 import 'playlist_screen.dart';
@@ -14,31 +20,87 @@ final ButtonStyle compactButton = FilledButton.styleFrom(
   textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
 );
 
-/// The first letter of a name in a circle. The colour comes from the name, so a person keeps theirs everywhere.
-class Avatar extends StatelessWidget {
+/// A person in a circle: their picture when they have one ([userId] and [version], from the friends list), else the first
+/// letter of their name. The colour comes from the name, so a person keeps theirs everywhere. The letter shows while a
+/// picture loads and stays when it cannot be had, so nothing ever shows as a blank or a broken image.
+class Avatar extends StatefulWidget {
   final String name;
   final double size;
-  const Avatar({super.key, required this.name, required this.size});
+  final String? userId;
+  final int? version;
+  const Avatar({super.key, required this.name, required this.size, this.userId, this.version});
+
+  @override
+  State<Avatar> createState() => _AvatarState();
+}
+
+class _AvatarState extends State<Avatar> {
+  Future<Uint8List?>? _picture;
+
+  bool get _hasPicture => widget.userId != null && widget.version != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _ask();
+  }
+
+  @override
+  void didUpdateWidget(Avatar old) {
+    super.didUpdateWidget(old);
+    if (old.userId != widget.userId || old.version != widget.version) _ask();
+  }
+
+  void _ask() => _picture = _hasPicture ? AvatarImages.shared.get(widget.userId!, widget.version!) : null;
 
   @override
   Widget build(BuildContext context) {
-    final hue = avatarHue(name).toDouble();
+    final size = widget.size;
+    final hue = avatarHue(widget.name).toDouble();
+    final name = widget.name;
     final initial = name.isEmpty ? '?' : String.fromCharCode(name.runes.first).toUpperCase();
-    return ExcludeSemantics(
-      child: Container(
-        width: size,
-        height: size,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [HSVColor.fromAHSV(1, hue, 0.45, 0.9).toColor(), HSVColor.fromAHSV(1, hue, 0.6, 0.72).toColor()],
-          ),
+    final letter = Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [HSVColor.fromAHSV(1, hue, 0.45, 0.9).toColor(), HSVColor.fromAHSV(1, hue, 0.6, 0.72).toColor()],
         ),
-        child: Text(initial, style: TextStyle(fontSize: size * 0.45, fontWeight: FontWeight.w600, color: Colors.white)),
       ),
+      child: Text(initial, style: TextStyle(fontSize: size * 0.45, fontWeight: FontWeight.w600, color: Colors.white)),
+    );
+    return ExcludeSemantics(
+      child: _picture == null
+          ? letter
+          : FutureBuilder<Uint8List?>(
+              future: _picture,
+              builder: (context, snap) {
+                final bytes = snap.data;
+                if (bytes == null) return letter;
+                // decoded at the size it is drawn at: a 192 px picture in a 20 px chip is not held at 192
+                final px = (size * MediaQuery.devicePixelRatioOf(context)).round();
+                return SizedBox(
+                  width: size,
+                  height: size,
+                  child: ClipOval(
+                    child: Image.memory(
+                      bytes,
+                      width: size,
+                      height: size,
+                      fit: BoxFit.cover,
+                      cacheWidth: px,
+                      cacheHeight: px,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => letter,
+                    ),
+                  ),
+                );
+              },
+            ),
     );
   }
 }
@@ -46,8 +108,10 @@ class Avatar extends StatelessWidget {
 /// A person: an avatar, the name, a line of detail and actions on the right. A long name gives way to the actions.
 class PersonRow extends StatelessWidget {
   final String name, detail;
+  final String? userId;
+  final int? version;
   final List<Widget> actions;
-  const PersonRow({super.key, required this.name, required this.detail, this.actions = const []});
+  const PersonRow({super.key, required this.name, required this.detail, this.userId, this.version, this.actions = const []});
 
   @override
   Widget build(BuildContext context) {
@@ -55,7 +119,7 @@ class PersonRow extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
       child: Row(children: [
-        Avatar(name: name, size: 36),
+        Avatar(name: name, size: 36, userId: userId, version: version),
         const SizedBox(width: 12),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -69,22 +133,80 @@ class PersonRow extends StatelessWidget {
   }
 }
 
+/// One friend's song: their picture, their name, the song and artist, and "Listening now" or how long ago. A tap plays it.
+/// The status takes the end of the row, so a long name or title gives way to it and not the other way round.
+class ActivityRow extends StatelessWidget {
+  final FriendActivity activity;
+  final VoidCallback onTap;
+  const ActivityRow({super.key, required this.activity, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final a = activity;
+    final track = a.song.track;
+    final artist = track.artistLine;
+    final status = a.live ? 'Listening now' : agoText(a.at);
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+        child: Row(children: [
+          Avatar(name: a.username, size: 36, userId: a.userId, version: a.avatarVersion),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(a.username, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
+              Text(artist.isEmpty ? track.title : '${track.title} · $artist',
+                  maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
+            ]),
+          ),
+          const SizedBox(width: 8),
+          Text(status,
+              maxLines: 1,
+              style: theme.textTheme.bodySmall?.copyWith(
+                  color: a.live ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant,
+                  fontWeight: a.live ? FontWeight.w600 : null)),
+        ]),
+      ),
+    );
+  }
+}
+
 /// Shows the Friends screen: requests waiting on the user (Accept, Decline), the ones the user sent, then friends.
 /// Add Friend sends a request by username. It stays current through [Social]'s socket, so it has no refresh button.
 class FriendsScreen extends StatefulWidget {
   final Social social;
-  FriendsScreen({super.key, Social? social}) : social = social ?? Social.shared;
+
+  /// Plays a friend's song; the app's player unless a test gives another.
+  final void Function(Track track)? onPlay;
+  FriendsScreen({super.key, Social? social, this.onPlay}) : social = social ?? Social.shared;
 
   @override
   State<FriendsScreen> createState() => _FriendsScreenState();
 }
 
 class _FriendsScreenState extends State<FriendsScreen> {
+  Timer? _again;
+
   @override
   void initState() {
     super.initState();
     widget.social.refresh(); // what changed while the screen was closed is already in; this catches the rest
+    widget.social.refreshActivity();
+    // what friends are playing changes without a message to tell us, so it is asked for while this screen is open: one
+    // small request every 30 s, and none once the screen is closed
+    _again = Timer.periodic(const Duration(seconds: 30), (_) => widget.social.refreshActivity());
   }
+
+  @override
+  void dispose() {
+    _again?.cancel();
+    super.dispose();
+  }
+
+  void _play(Track track) => (widget.onPlay ?? (t) => Scope.of(context).player.play([t]))(track);
 
   void _say(String? problem) {
     if (problem != null) ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
@@ -112,7 +234,7 @@ class _FriendsScreenState extends State<FriendsScreen> {
           padding: EdgeInsets.fromLTRB(pad, 18, pad, 4),
           sliver: SliverToBoxAdapter(child: Text(text, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold))),
         );
-    Widget rows(List<Friend> people, Widget Function(Friend) row) => SliverPadding(
+    Widget rows<T>(List<T> people, Widget Function(T) row) => SliverPadding(
           padding: EdgeInsets.symmetric(horizontal: pad - 8),
           sliver: SliverList.builder(itemCount: people.length, itemBuilder: (_, i) => row(people[i])),
         );
@@ -173,11 +295,15 @@ class _FriendsScreenState extends State<FriendsScreen> {
             heading('Sent'),
             rows(s.outgoing, (p) => PersonRow(name: p.username, detail: _on('Request sent', p.since))),
           ],
+          if (s.activity.isNotEmpty) ...[
+            heading('Listening'),
+            rows(s.activity, (a) => ActivityRow(activity: a, onTap: () => _play(a.song.track))),
+          ],
           if (s.friends.isNotEmpty) ...[
             heading('Your Friends'),
             rows(
               s.friends,
-              (f) => PersonRow(name: f.username, detail: _on('Friends since', f.since), actions: [
+              (f) => PersonRow(name: f.username, detail: _on('Friends since', f.since), userId: f.userId, version: f.avatarVersion, actions: [
                 GlassMenuButton<String>(
                   tooltip: 'More about ${f.username}',
                   icon: const Icon(FluentIcons.more_horizontal_24_regular, size: 20),

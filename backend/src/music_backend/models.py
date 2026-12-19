@@ -404,6 +404,9 @@ class FriendUser(BaseModel):
     user_id: UUID
     username: str
     since: datetime                            # friends_since for friends, created_at for requests
+    # the version of their picture, which is in its address (GET /avatars/{id}?v=); None when they have none, and in
+    # request lists (a picture is for friends). Without one the apps draw their initial on a colour from their name
+    avatar_version: int | None = None
 
 
 class FriendRequests(BaseModel):
@@ -526,13 +529,13 @@ class JamState(BaseModel):
     current: JamQueueEntry | None
     is_playing: bool
     position_seconds: float
-    queue: list[JamQueueEntry]
-    # Two host settings, off by default: every member hears the room's song, in step, and controls it.
-    # only_host_plays: the room plays on the host's device alone (friends in one room); every other member's player
     # A song that has just begun starts a beat after the room says so (services/jam.py START_LEAD): the seconds left
     # of it, 0 once it runs, while paused and for a seek, a pause or a play. position_seconds holds at 0 until then.
     # Older apps do not know it and start the song when it is loaded, as they always did.
     starts_in: float = 0.0
+    queue: list[JamQueueEntry]
+    # Two host settings, off by default: every member hears the room's song, in step, and controls it.
+    # only_host_plays: the room plays on the host's device alone (friends in one room); every other member's player
     # follows without sound. only_host_controls: members may only add songs to the end of the queue.
     only_host_plays: bool = False
     only_host_controls: bool = False
@@ -644,3 +647,26 @@ class SpotifyImportStatus(BaseModel):
     missing : list[str]          # the first 200 songs not found, "Title — Artist"
     finished : bool
     failed : str | None = None
+
+
+class Profile(BaseModel):
+    """GET /profile: you, as your friends see you."""
+    user_id: UUID
+    username: str
+    avatar_version: int | None
+    share_activity: bool
+
+
+class ProfileChange(BaseModel):
+    """PATCH /profile: what to change; nothing else changes."""
+    share_activity: bool
+
+
+class FriendActivity(BaseModel):
+    """One friend in the activity feed: the last song they played, when, and whether it is playing now."""
+    user_id: UUID
+    username: str
+    avatar_version: int | None
+    song: LibrarySong
+    at: datetime
+    live: bool
