@@ -555,6 +555,11 @@ class Player extends ChangeNotifier implements JamPlayer {
   @override
   void jamFollowSeek(double seconds) => _seekLocal(seconds);
 
+  /// The room's next songs: their audio links are looked up now. This device's own queue holds only the room's current song,
+  /// so [_announce] never saw the next ones.
+  @override
+  void jamWarm(List<Listing> next) => Api.prefetch(next).catchError((_) {});
+
   // MARK: loading
 
   void _go(int? i) {
@@ -588,6 +593,7 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// copy is chosen in the middle of a song; a second or less, or the last two, start the copy from its beginning.
   Future<void> _load(Listing l, {bool fresh = false, bool start = true, double? resumeAt}) async {
     final mine = ++_loads;
+    final began = DateTime.now();
     _restoredAt = null;
     _loading = true;
     _ready = false;
@@ -608,6 +614,22 @@ class Player extends ChangeNotifier implements JamPlayer {
         await _audio.setAudioSource(child).timeout(loadTimeout);
       }
       if (mine != _loads) return;
+      // The room's song, ready before its beat (docs/jam.md, "The start beat"): held until then, so every device starts
+      // it from 0:00 together. A song that is ready after its beat starts where the room is, as it always did.
+      final forRoom = _resumeAt != null;
+      final loadedIn = DateTime.now().difference(began).inMilliseconds;
+      var held = 0;
+      if (forRoom) {
+        final wait = jam?.untilStart ?? 0;
+        if (wait > 0) {
+          held = (wait * 1000).round();
+          await Future<void>.delayed(Duration(milliseconds: held));
+          if (mine != _loads) return;
+        }
+        _log(held > 0
+            ? 'jam: ready in $loadedIn ms, held $held ms for the room to start'
+            : 'jam: ready in $loadedIn ms, after the room started (it began at ${(jam?.playhead ?? 0).toStringAsFixed(1)} s)');
+      }
       // a copy chosen mid-song (resumeAt) or the room's song in a jam (_resumeAt) carries on from that second; a second
       // or less, or the last two, start from the beginning
       final at = resumeAt ?? (_resumeAt != null ? jam?.playhead ?? _resumeAt : null);

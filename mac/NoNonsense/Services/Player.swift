@@ -237,11 +237,15 @@ final class Player {
     private func announceNext() {
         // the next two songs that will stream (a downloaded one plays from its file: nothing to make ready)
         var probe = order, next: [Listing] = [], steps = 0
-        while next.count < 2, steps < 10, let n = probe.indexAfterNext(), n != order.index {
-            let track = probe.tracks[n]
-            if downloads.file(for: track) == nil { next.append(track.best) }
-            probe.move(to: n)
-            steps += 1
+        if let room = jam?.state {
+            next = Array(room.queue.prefix(2).map(\.listing))      // in a jam the room's queue is what plays next
+        } else {
+            while next.count < 2, steps < 10, let n = probe.indexAfterNext(), n != order.index {
+                let track = probe.tracks[n]
+                if downloads.file(for: track) == nil { next.append(track.best) }
+                probe.move(to: n)
+                steps += 1
+            }
         }
         Prefetcher.shared.queueChanged(next, playing: playingListing)
         refillIfNeeded()
@@ -674,14 +678,44 @@ final class Player {
     /// True while the room's state is applied: those seeks are the room's own, not commands to send back.
     @ObservationIgnored private var jamApplying = false
 
-    /// The host's player: the room's current song, from the room's playhead.
+    /// The host's player: the room's current song, from the room's playhead. A `seconds` below 0 is a song that has
+    /// just begun, with that long to go until the room starts it (docs/jam.md, "The start beat"): it loads now and is
+    /// held until then, so every device starts it from 0:00 together. A song ready after its beat starts where the room is.
     func jamLoad(_ track: Track, at seconds: Double, playing: Bool) {
+        jamBeatGeneration += 1
         reportSkipIfNeeded()
         order.load([track], startAt: 0, keys: nil, source: "jam", shuffled: false)
         startCurrent()
         resumeAt = seconds
         resumeFromRoom = true
-        if !playing { jamFollow(playing: false) }
+        if !playing {
+            jamBeatPending = false
+            jamFollow(playing: false)
+        } else if seconds < 0 {
+            jamBeatPending = true
+            jamFollow(playing: false)
+            let generation = jamBeatGeneration
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(-seconds))
+                // not after another song, a pause, or leaving: those change the generation or end the wait
+                guard let self, self.jamBeatGeneration == generation, self.jamBeatPending else { return }
+                self.jamBeatPending = false
+                if self.jam != nil { self.jamFollow(playing: true) }       // left the jam meanwhile: the song stays held
+            }
+        } else {
+            jamBeatPending = false
+        }
+    }
+
+    /// True from loading the room's song until its beat comes: the player holds it, and the room's other messages do not
+    /// start it early (JamSession.follow).
+    @ObservationIgnored private(set) var jamBeatPending = false
+    @ObservationIgnored private var jamBeatGeneration = 0
+
+    /// The room paused in the beat: the song stays held, and does not start when the beat comes.
+    func jamCancelBeat() {
+        jamBeatGeneration += 1
+        jamBeatPending = false
     }
 
     /// The host's player: playing or paused as the room is.
@@ -693,6 +727,10 @@ final class Player {
         position = livePosition
         publish()
     }
+
+    /// The room's next songs: their addresses are looked up now. This player's own queue holds only the room's current song,
+    /// so `announceNext` never saw the next ones.
+    func jamWarm(_ next: [Listing]) { Prefetcher.shared.queueChanged(next, playing: playingListing) }
 
     /// The host's player: the room's playhead after someone seeked.
     func jamFollow(seek seconds: Double) {

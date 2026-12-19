@@ -38,6 +38,9 @@ nonisolated struct JamState: Codable, Equatable, Sendable {
     let current: JamEntry?
     let isPlaying: Bool
     let positionSeconds: Double
+    /// A song that has just begun starts a beat after the room says so, so every device can load it first: the seconds
+    /// left of that beat when the message was made, else 0 (docs/jam.md, "The start beat"). A server from before says nothing.
+    let startsIn: Double
     let queue: [JamEntry]
     /// The host plays the room on their device alone: every other member's player follows without sound.
     let onlyHostPlays: Bool
@@ -45,7 +48,7 @@ nonisolated struct JamState: Codable, Equatable, Sendable {
     let onlyHostControls: Bool
     enum CodingKeys: String, CodingKey {
         case code, name, members, current, queue
-        case roomID = "room_id"; case hostID = "host_id"; case isPlaying = "is_playing"; case positionSeconds = "position_seconds"
+        case roomID = "room_id"; case hostID = "host_id"; case isPlaying = "is_playing"; case positionSeconds = "position_seconds"; case startsIn = "starts_in"
         case onlyHostPlays = "only_host_plays"; case onlyHostControls = "only_host_controls"
     }
 
@@ -59,6 +62,7 @@ nonisolated struct JamState: Codable, Equatable, Sendable {
         current = try c.decodeIfPresent(JamEntry.self, forKey: .current)
         isPlaying = try c.decode(Bool.self, forKey: .isPlaying)
         positionSeconds = try c.decode(Double.self, forKey: .positionSeconds)
+        startsIn = try c.decodeIfPresent(Double.self, forKey: .startsIn) ?? 0
         queue = try c.decode([JamEntry].self, forKey: .queue)
         // a server from before sends neither
         onlyHostPlays = try c.decodeIfPresent(Bool.self, forKey: .onlyHostPlays) ?? false
@@ -170,10 +174,17 @@ final class JamSession {
     /// Where the room's song is now: the last position the room gave, plus the time since while it plays (the server's
     /// playhead). A song loaded for the room starts here once it is ready: the position from when its state arrived
     /// was as old as the load was long, and a member started that far behind until the host's next report, 15 s later
-    /// (#28).
+    /// (#28). Below 0 while a song that has just begun waits for its beat: it reaches 0:00 when the room's song starts.
     var playhead: Double? {
         guard state?.current != nil else { return nil }
         return mark.seconds + (mark.playing ? Date().timeIntervalSince(mark.at) : 0)
+    }
+
+    /// The seconds until the room's song starts, while it waits for its beat (a device that has loaded the song sooner
+    /// holds it until then); 0 once it runs, while it is paused, and with a server that never says.
+    var untilStart: Double {
+        guard let at = playhead, at < 0 else { return 0 }
+        return -at
     }
 
     var isHost: Bool { state != nil && state?.hostID == me }
@@ -270,6 +281,7 @@ final class JamSession {
         connected = false
         UserDefaults.standard.removeObject(forKey: Self.roomKey)   // signed out too: the next account must not come back in
         state = nil
+        warmed = nil
         problem = nil
         loadedEntry = nil
         radioAskedAfter = nil
@@ -338,13 +350,23 @@ final class JamSession {
             add([Track(best: song.listing, listings: [song.listing] + song.copies, choosingVersion: false)], .now)
             return
         }
-        if !locked() { send(JamCommand(type: play ? "play" : "pause")) }
+        guard !locked() else { return }
+        // this Mac does what the button says at once and the room's answer confirms it: waiting a round trip for it left
+        // the button doing nothing for a moment, and a second press then did nothing either (it sent the same command again)
+        if send(JamCommand(type: play ? "play" : "pause")), let player {
+            if !play { player.jamCancelBeat() }                  // a song held for its beat is paused too
+            if !player.jamBeatPending { player.jamFollow(playing: play) }
+        }
     }
     func skip() { if !locked() { send(JamCommand(type: "skip")) } }
     /// The room's last song again in its first 3 s, else this one from the start: the server decides by its playhead
     /// (docs/jam.md, Previous).
     func previous() { if !locked() { send(JamCommand(type: "previous")) } }
-    func seek(to seconds: Double) { if !locked() { send(JamCommand(type: "seek", seconds: max(0, seconds))) } }
+    func seek(to seconds: Double) {
+        guard !locked() else { return }
+        let to = max(0, seconds)
+        if send(JamCommand(type: "seek", seconds: to)) { player?.jamFollow(seek: to) }      // at once, as Pause and Play
+    }
 
     /// Whether you may control the room: everyone may, unless the host chose to control it alone.
     var canControl: Bool { isHost || state?.onlyHostControls != true }
@@ -436,11 +458,23 @@ final class JamSession {
     /// A new state: kept, told, and this Mac's player made to match it.
     private func apply(_ room: JamState) {
         let was = state
-        mark = (room.positionSeconds, room.isPlaying, Date())
+        mark = (room.positionSeconds - room.startsIn, room.isPlaying, Date())
         if room != state { state = room }
         if let was, was.hostID != room.hostID { sayNewHost(was, room) }
         follow()
+        warm(room)
         refillIfNeeded(room)
+    }
+
+    /// The two songs after the current one, asked to be made ready when they change (not on every message): their audio
+    /// addresses are looked up before anyone presses skip, so each starts in a fraction of a second on every device alike.
+    @ObservationIgnored private var warmed: String?
+    private func warm(_ room: JamState) {
+        let next = Array(room.queue.prefix(2).map(\.listing))
+        let key = next.map(\.key).joined(separator: "|")
+        guard key != warmed else { return }
+        warmed = key
+        player?.jamWarm(next)
     }
 
     /// "“Kai” left the jam. You're the host now.": the host left, or handed the role on (docs/jam.md).
@@ -469,6 +503,12 @@ final class JamSession {
                                at: at, playing: room.isPlaying)
                 return
             }
+        }
+        // the song is held for its beat (Player.jamLoad): another message from the room (a song added, the host's report)
+        // does not start it early; a room paused meanwhile stays paused
+        if player.jamBeatPending {
+            if room.isPlaying { return }
+            player.jamCancelBeat()
         }
         if room.isPlaying != player.isPlaying { player.jamFollow(playing: room.isPlaying) }
         // a song still loading starts at the playhead when it is ready (Player.statusChanged)
@@ -557,6 +597,7 @@ final class JamSession {
         case "error":
             problem = envelope.detail
             if let detail = envelope.detail { onNotice?(detail) }      // shown where you are, not only in the popover
+            follow()                         // a control this Mac took at once and the server refused: back to the room
         case "out":
             out(envelope.reason == "left" ? "You left the jam on another device." : "The host removed you from the jam.")
         default: break                         // "pong"

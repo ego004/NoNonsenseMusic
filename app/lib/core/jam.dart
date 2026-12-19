@@ -62,6 +62,7 @@ class JamState {
     required this.isPlaying,
     required this.positionSeconds,
     required this.queue,
+    this.startsIn = 0,
     this.onlyHostPlays = false,
     this.onlyHostControls = false,
   });
@@ -80,6 +81,10 @@ class JamState {
 
   /// Where the current song is, as of the message.
   final double positionSeconds;
+
+  /// A song that has just begun starts a beat after the room says so, so every device can load it first: the seconds
+  /// left of that beat when the message was made, else 0 (docs/jam.md, "The start beat"). An older server says nothing.
+  final double startsIn;
   final List<JamEntry> queue;
 
   factory JamState.fromJson(Map<String, dynamic> j) => JamState(
@@ -91,6 +96,7 @@ class JamState {
         current: j['current'] == null ? null : JamEntry.fromJson(j['current'] as Map<String, dynamic>),
         isPlaying: j['is_playing'] as bool? ?? false,
         positionSeconds: (j['position_seconds'] as num?)?.toDouble() ?? 0,
+        startsIn: (j['starts_in'] as num?)?.toDouble() ?? 0,
         queue: [for (final e in (j['queue'] as List?) ?? const []) JamEntry.fromJson(e as Map<String, dynamic>)],
         onlyHostPlays: j['only_host_plays'] as bool? ?? false,
         onlyHostControls: j['only_host_controls'] as bool? ?? false,
@@ -115,12 +121,13 @@ class JamState {
       other.current == current &&
       other.isPlaying == isPlaying &&
       other.positionSeconds == positionSeconds &&
+      other.startsIn == startsIn &&
       other.onlyHostPlays == onlyHostPlays &&
       other.onlyHostControls == onlyHostControls &&
       listEquals(other.members, members) &&
       listEquals(other.queue, queue);
   @override
-  int get hashCode => Object.hash(roomId, code, name, hostId, current, isPlaying, positionSeconds, onlyHostPlays, onlyHostControls);
+  int get hashCode => Object.hash(roomId, code, name, hostId, current, isPlaying, positionSeconds, startsIn, onlyHostPlays, onlyHostControls);
 }
 
 /// One control message for the room (`JamCommand` on the server). Only the fields a command uses are sent.
@@ -240,6 +247,11 @@ abstract interface class JamPlayer {
 
   /// Moves to the room's playhead, without telling the room.
   void jamFollowSeek(double seconds);
+
+  /// The room's next songs are known: their audio links are looked up now, so that each starts in a fraction of a second
+  /// when its turn comes, on every device alike (a song loaded cold takes one to three seconds, and the room waits for the
+  /// slowest).
+  void jamWarm(List<Listing> next);
 
   /// A member whose device follows without sound (Play here off, or the host playing the room alone): the room's song
   /// follows along silently, apart from the user's own volume.
@@ -382,6 +394,7 @@ class JamSession extends ChangeNotifier {
     _reporter = null;
     final was = state;
     state = null;
+    _warmed = null;
     problem = null;
     _loadedEntry = _radioAskedAfter = null;
     _station = null;
@@ -458,7 +471,10 @@ class JamSession extends ChangeNotifier {
       if (song == null) return player?.jamSay('Nothing is playing in the jam. Play any song to start it.');
       return add([Track(song.listing, [song.listing, ...song.copies], choosingVersion: false)], placement: 'now');
     }
-    if (!_locked()) _send(play ? const JamCommand.play() : const JamCommand.pause());
+    if (_locked()) return;
+    // this device does what the button says at once and the room's answer confirms it: waiting a round trip for it left the
+    // button doing nothing for a moment, and a second press then did nothing either (it sent the same command again)
+    if (_send(play ? const JamCommand.play() : const JamCommand.pause())) player?.jamFollowPlaying(play);
   }
 
   void skip() {
@@ -470,7 +486,9 @@ class JamSession extends ChangeNotifier {
   }
 
   void seek(double seconds) {
-    if (!_locked()) _send(JamCommand.seek(seconds < 0 ? 0 : seconds));
+    if (_locked()) return;
+    final to = seconds < 0 ? 0.0 : seconds;
+    if (_send(JamCommand.seek(to))) player?.jamFollowSeek(to);   // at once, as Pause and Play: the room's answer agrees
   }
 
   /// Whether this member may control the room: everyone may, unless the host chose to control it alone.
@@ -577,16 +595,24 @@ class JamSession extends ChangeNotifier {
   /// Where the room's song is now: the last position the room gave, plus the time since while it plays (the server's
   /// playhead). A song loaded for the room starts here once it is ready: the position from when its state arrived was
   /// as old as the load was long, and a member started that far behind until the host's next report, 15 s later (#28).
+  /// Below 0 while a song that has just begun waits for its beat: it reaches 0:00 when the room's song starts.
   double? get playhead {
     if (state?.current == null) return null;
     final since = _mark.playing ? DateTime.now().difference(_mark.at).inMilliseconds / 1000 : 0;
     return _mark.seconds + since;
   }
 
+  /// The seconds until the room's song starts, while it waits for its beat (a device that has loaded the song sooner
+  /// holds it until then); 0 once it runs, while it is paused, and for a room that never says (an older server).
+  double get untilStart {
+    final at = playhead;
+    return at == null || at >= 0 ? 0 : -at;
+  }
+
   /// A new state: kept, told, and this device's player made to match it.
   void _apply(JamState room) {
     final was = state;
-    _mark = (seconds: room.positionSeconds, playing: room.isPlaying, at: DateTime.now());
+    _mark = (seconds: room.positionSeconds - room.startsIn, playing: room.isPlaying, at: DateTime.now());
     if (room != state) {
       state = room;
       notifyListeners();
@@ -599,7 +625,19 @@ class JamSession extends ChangeNotifier {
       _reporter = reporting ? Timer.periodic(reportEvery, (_) => _report()) : null;
     }
     _follow();
+    _warm(room);
     _refill(room);
+  }
+
+  /// The two songs after the current one, asked to be made ready when they change (not on every message).
+  static const warmAhead = 2;
+  String? _warmed;
+  void _warm(JamState room) {
+    final next = [for (final e in room.queue.take(warmAhead)) e.listing];
+    final key = [for (final l in next) l.key].join('|');
+    if (key == _warmed) return;
+    _warmed = key;
+    if (next.isNotEmpty) player?.jamWarm(next);
   }
 
   void _report() {
@@ -716,6 +754,7 @@ class JamSession extends ChangeNotifier {
         problem = message['detail'] as String?;
         if (problem != null) player?.jamSay(problem!);
         notifyListeners();
+        _follow();      // a control this device took at once and the server refused: back to what the room is doing
       case 'out':
         _out(message['reason'] == 'left' ? 'You left the jam on another device.' : 'The host removed you from the jam.');
     }

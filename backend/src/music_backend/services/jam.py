@@ -35,6 +35,16 @@ MAX_COMMANDS = 60          # per member per room per minute: a human cannot usef
 MAX_FRAME_BYTES = 192 * 1024
 COMMAND_WINDOW = 60.0
 MAX_ROOMS_PER_USER = 20
+# A song that starts from its beginning starts this long after the room says so (19 Dec 2026). Every device has to load
+# it first (1 to 3 s: a stream address, then the first bytes), and with the clock running from the command each one
+# started where the clock had got to, so everyone missed the opening seconds, each by a different amount. A device that
+# is ready sooner waits, and the others start in step; one slower than this still starts where the room is, as before.
+# Below the apps' 2.5 s seek tolerance, so an app that does not know about it (an older one) is not pulled back.
+START_LEAD = 2.0
+# The host's app reports its place every 15 s. A report sent before it heard of the last seek or skip arrives after it, with
+# the place from before; so one that arrives within this many seconds of the room moving is dropped. A round trip is under
+# a second on a good line and a few on a bad one; the next report is 15 s away, so waiting costs nothing.
+STALE_REPORT = 3.0
 ROOM_IDLE_SECONDS = 2 * 60 * 60
 MAX_SOCKETS_PER_USER = 5
 SEND_TIMEOUT = 3.0
@@ -93,6 +103,7 @@ class Room:
     only_host_plays: bool = False                  # the host's device plays the room alone; the others follow silently
     only_host_controls: bool = False               # members may only add songs to the end of the queue
     touched_at: float = field(default_factory=time.monotonic)
+    moved_at: float = 0.0                          # when a command last moved the playhead (STALE_REPORT)
 
 
 class JamHub:
@@ -272,7 +283,7 @@ class JamHub:
         """
         if not room.is_playing:
             return room.position_seconds
-        position = room.position_seconds + (time.time() - room.position_at)
+        position = room.position_seconds + max(0.0, time.time() - room.position_at)   # position_at is ahead in the beat
         duration = room.current.listing.duration if room.current else 0
         return min(position, duration) if duration > 0 else position
 
@@ -286,6 +297,7 @@ class JamHub:
             current=room.current,
             is_playing=room.is_playing,
             position_seconds=self.playhead(room),
+            starts_in=round(max(0.0, room.position_at - time.time()), 3) if room.is_playing else 0.0,
             queue=list(room.queue),
             only_host_plays=room.only_host_plays,
             only_host_controls=room.only_host_controls,
@@ -331,6 +343,11 @@ class JamHub:
             # after a pause would otherwise desync the room until the host plays again
             if cmd.seconds is None or cmd.seconds < 0 or room.current is None or not room.is_playing:
                 return
+            # a report sent before the host's app heard of the last seek or skip arrives after it, with the place from
+            # before: taken at its word it puts the room back and undoes the seek for everyone. Only a correction, and the
+            # next comes in 15 s, so one that arrives soon after the room moved is dropped (docs/jam.md)
+            if time.time() - room.moved_at < STALE_REPORT:
+                return
             room.position_seconds = cmd.seconds
             room.position_at = time.time()
             self.touch(room)
@@ -338,6 +355,7 @@ class JamHub:
             await self.broadcast(room, {"type": "position", "seconds": self.playhead(room), "is_playing": True},
                                  skip=sender)
             return
+        before = (room.position_seconds, room.position_at, room.is_playing, room.current and room.current.entry_id)
         if cmd.type == "ended":
             # every member's app sends it as the song ends there: the host's moves the room on, and so does the first
             # member's near the end; the others (the same entry again, or a member's far from the end) change nothing
@@ -376,9 +394,11 @@ class JamHub:
             if room.played and self.playhead(room) < PREVIOUS_WITHIN:
                 room.queue.insert(0, room.current)       # Next comes back to it
                 room.current = room.played.pop()
-            room.position_seconds = 0.0
-            room.position_at = time.time()
-            room.is_playing = True
+                self._begin(room)                        # another song: every device loads it
+            else:
+                room.position_seconds = 0.0              # the same song again: every device has it and only seeks
+                room.position_at = time.time()
+                room.is_playing = True
         elif cmd.type == "add":
             if not cmd.listings:
                 await sender.send_json({"type": "error", "detail": "Nothing to add."})
@@ -395,16 +415,12 @@ class JamHub:
             if room.current is None:
                 room.current = entries[0]
                 room.queue.extend(entries[1:])
-                room.position_seconds = 0.0
-                room.position_at = time.time()
-                room.is_playing = True               # adding to an idle room starts it
+                self._begin(room)                    # adding to an idle room starts it
             elif cmd.placement == "now":
                 self._played(room)
                 room.current = entries[0]            # Play: this song at once; the one playing is dropped, as jump does
                 room.queue[0:0] = entries[1:]
-                room.position_seconds = 0.0
-                room.position_at = time.time()
-                room.is_playing = True
+                self._begin(room)
             elif cmd.placement == "next":
                 room.queue[0:0] = entries            # Play Next: first in the queue, in the order given
             else:
@@ -449,11 +465,20 @@ class JamHub:
                 return
             self._played(room)
             room.current = room.queue.pop(index)      # the entry leaves the queue; the song playing is dropped
-            room.position_seconds = 0.0
-            room.position_at = time.time()
-            room.is_playing = True
+            self._begin(room)
+        if before != (room.position_seconds, room.position_at, room.is_playing, room.current and room.current.entry_id):
+            room.moved_at = time.time()                  # something moved the playhead: reports in flight are stale
         self.touch(room)
         await self.broadcast(room, {"type": "state", "data": self.state(room).model_dump(mode="json")})
+
+    @staticmethod
+    def _begin(room: Room) -> None:
+        """The room's song, a new one, from its beginning, playing: the room's clock starts START_LEAD from now. Until then
+        the playhead holds at 0 and the state says how long is left (`starts_in`), so a device that has loaded the song
+        by then plays it from 0:00 on the beat."""
+        room.position_seconds = 0.0
+        room.position_at = time.time() + START_LEAD
+        room.is_playing = True
 
     @staticmethod
     def _played(room: Room) -> None:
@@ -469,9 +494,12 @@ class JamHub:
         if played:
             cls._played(room)
         room.current = room.queue.pop(0) if room.queue else None
-        room.position_seconds = 0.0
-        room.position_at = time.time()
-        room.is_playing = room.current is not None
+        if room.current is not None:
+            cls._begin(room)
+        else:
+            room.position_seconds = 0.0
+            room.position_at = time.time()
+            room.is_playing = False
 
     def touch(self, room: Room) -> None:
         room.touched_at = time.monotonic()

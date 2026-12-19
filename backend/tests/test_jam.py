@@ -367,6 +367,7 @@ async def test_position_heartbeat_only_from_host():
     room.sockets[sender] = u
     room.sockets[bystander] = other
     await hub.handle_command(room, u, JamCommand(type="add", listings=[make_listing(1, duration=300)]), sender)
+    room.moved_at -= 10                                      # the song has been playing a while: a report is taken as it is
     await hub.handle_command(room, u, JamCommand(type="position", seconds=100), sender)
     assert room.position_seconds == 100
     assert bystander.last() == {"type": "position", "seconds": pytest.approx(100, abs=2), "is_playing": True}
@@ -791,6 +792,7 @@ async def test_the_hosts_report_reaches_the_members_and_not_the_host():
     room, host, member, host_ws, member_ws = two_people_in_a_room(hub)
     await hub.handle_command(room, host, JamCommand(type="add", listings=[make_listing(1)]), host_ws)
     sent_to_host = len(host_ws.sent)
+    room.moved_at -= 10                                      # the song has been playing a while
     await hub.handle_command(room, host, JamCommand(type="position", seconds=30), host_ws)
     assert member_ws.last() == {"type": "position", "seconds": pytest.approx(30, abs=1), "is_playing": True}
     assert len(host_ws.sent) == sent_to_host, "its own place is the one thing the host never needs"
@@ -867,3 +869,153 @@ def test_11_a_removed_member_is_told_and_their_socket_closes(client):
         with pytest.raises(Exception):
             ws.receive_json()                                                # closed: it used to stay open, silent
     assert bob("GET", f"/jam/{room['room_id']}").status_code == 404
+
+
+# ---------- the start beat (19 Dec 2026) ----------
+# The room's clock used to start the moment the server took the command, while every device then spent 1 to 3 s loading
+# the song: each started where the clock had got to, so everyone missed the first seconds, each a different amount.
+# Now a song that starts from its beginning starts a beat later (`starts_in` says how long), and a device that has
+# loaded it by then plays it from 0:00 on the beat.
+
+def state_of(sender) -> dict:
+    return sender.last()["data"]
+
+
+@pytest.mark.anyio
+async def test_a_song_that_starts_from_its_beginning_waits_a_beat_for_every_device_to_load():
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1)]), sender)
+    state = state_of(sender)
+    assert state["is_playing"] is True and state["position_seconds"] == 0
+    assert state["starts_in"] == pytest.approx(jam.START_LEAD, abs=0.3)
+
+
+@pytest.mark.anyio
+async def test_the_playhead_holds_at_zero_through_the_beat_and_runs_after_it():
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1)]), sender)
+    room.position_at -= 1.0                                                  # a second later: half the beat is left
+    assert hub.playhead(room) == 0
+    assert hub.state(room).starts_in == pytest.approx(jam.START_LEAD - 1.0, abs=0.3)
+    room.position_at -= jam.START_LEAD                                       # the beat is over, and one second more
+    assert hub.playhead(room) == pytest.approx(1.0, abs=0.3)
+    assert hub.state(room).starts_in == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["skip", "previous", "jump", "now", "ended", "remove"])
+async def test_every_way_a_new_song_begins_has_the_beat(how):
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1), make_listing(2), make_listing(3)]), sender)
+    await hub.handle_command(room, room.host_id, JamCommand(type="skip"), sender)   # 2 plays, 1 is history
+    room.position_at -= 100                                                  # well into song 2, the beat long over
+    assert hub.state(room).starts_in == 0
+    command = {
+        "skip": JamCommand(type="skip"),
+        "jump": JamCommand(type="jump", entry_id=room.queue[0].entry_id),
+        "now": JamCommand(type="add", listings=[make_listing(9)], placement="now"),
+        "ended": JamCommand(type="ended", entry_id=room.current.entry_id),
+        "remove": JamCommand(type="remove", entry_id=room.current.entry_id),
+        "previous": JamCommand(type="previous"),
+    }[how]
+    if how == "previous":
+        room.position_at = time.time()                                       # within the first 3 s: the last song again
+        room.position_seconds = 1.0
+    title_before = room.current.listing.title
+    await hub.handle_command(room, room.host_id, command, sender)
+    assert room.current.listing.title != title_before, how
+    assert state_of(sender)["starts_in"] == pytest.approx(jam.START_LEAD, abs=0.3), how
+    assert state_of(sender)["position_seconds"] == 0, how
+
+
+@pytest.mark.anyio
+async def test_the_same_song_again_seek_pause_and_play_need_no_beat_because_every_device_has_the_song():
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1)]), sender)
+    room.position_at -= 100
+    await hub.handle_command(room, room.host_id, JamCommand(type="previous"), sender)   # nothing before it: restarts
+    assert state_of(sender)["starts_in"] == 0 and state_of(sender)["position_seconds"] == pytest.approx(0, abs=0.3)
+    await hub.handle_command(room, room.host_id, JamCommand(type="seek", seconds=42), sender)
+    assert state_of(sender)["starts_in"] == 0 and state_of(sender)["position_seconds"] == pytest.approx(42, abs=0.3)
+    await hub.handle_command(room, room.host_id, JamCommand(type="pause"), sender)
+    await hub.handle_command(room, room.host_id, JamCommand(type="play"), sender)
+    assert state_of(sender)["starts_in"] == 0 and state_of(sender)["position_seconds"] == pytest.approx(42, abs=0.3)
+
+
+@pytest.mark.anyio
+async def test_pausing_in_the_beat_holds_the_song_at_its_start_and_playing_goes_at_once():
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1)]), sender)
+    await hub.handle_command(room, room.host_id, JamCommand(type="pause"), sender)
+    assert state_of(sender)["is_playing"] is False and state_of(sender)["position_seconds"] == 0
+    assert state_of(sender)["starts_in"] == 0, "a paused room is not about to start"
+    await hub.handle_command(room, room.host_id, JamCommand(type="play"), sender)
+    assert state_of(sender)["is_playing"] is True and state_of(sender)["starts_in"] == 0
+
+
+def test_a_jam_started_or_joined_with_a_song_on_screen_has_no_beat_the_song_is_already_playing(client):
+    alice, bob = Person(client), Person(client)
+    room = alice("POST", "/jam", json={"song": song(1, seconds=61)}).json()
+    assert room["starts_in"] == 0 and room["position_seconds"] == pytest.approx(61, abs=1)
+    empty = alice("POST", "/jam", json={}).json()
+    joined = bob("POST", "/jam/join", json={"code": empty["code"], "song": song(5, seconds=40)}).json()
+    assert joined["starts_in"] == 0 and joined["position_seconds"] == pytest.approx(40, abs=1)
+
+
+# ---------- a report that crossed a control on the way (19 Dec 2026) ----------
+# The host's app reports its place every 15 s. One sent just before the room moved (someone's seek, a skip) reaches the
+# server just after, carrying the place from before it: taken at its word it put the room back where it had been, and the
+# seek was undone for everyone ("controls fight"). The server knows when the room last moved, so it drops a report that
+# arrives within STALE_REPORT of it: a report is only a correction, and the next one comes in 15 s.
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("move", [
+    JamCommand(type="seek", seconds=200),
+    JamCommand(type="pause"),
+    JamCommand(type="skip"),
+    JamCommand(type="previous"),
+])
+async def test_a_report_that_crossed_a_control_is_dropped(move):
+    hub, room, sender = fresh_room()
+    other = uuid4()
+    room.members[other] = "bob"
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(i, duration=300) for i in (1, 2)]), sender)
+    await hub.handle_command(room, room.host_id, JamCommand(type="seek", seconds=50), sender)
+    room.moved_at -= 10                                      # long enough ago: that seek is not what is being tested
+    await hub.handle_command(room, other, move, sender)      # a member moves the room
+    if move.type == "pause":
+        await hub.handle_command(room, other, JamCommand(type="play"), sender)
+    before = (room.position_seconds, room.position_at, room.current.entry_id)
+    await hub.handle_command(room, room.host_id, JamCommand(type="position", seconds=50), sender)   # the host's, from before
+    assert (room.position_seconds, room.position_at, room.current.entry_id) == before
+
+
+@pytest.mark.anyio
+async def test_a_report_after_the_window_is_taken_as_before(monkeypatch):
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1, duration=300)]), sender)
+    await hub.handle_command(room, room.host_id, JamCommand(type="seek", seconds=200), sender)
+    room.moved_at -= jam.STALE_REPORT + 0.5
+    await hub.handle_command(room, room.host_id, JamCommand(type="position", seconds=207), sender)
+    assert room.position_seconds == 207
+
+
+@pytest.mark.anyio
+async def test_commands_that_do_not_move_the_playhead_leave_the_reports_alone():
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1, duration=300)]), sender)
+    room.moved_at -= 10
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(2)]), sender)     # to the queue's end
+    await hub.handle_command(room, room.host_id, JamCommand(type="only_host_plays", on=True), sender)
+    await hub.handle_command(room, room.host_id, JamCommand(type="position", seconds=100), sender)
+    assert room.position_seconds == 100, "a song added to the queue does not make the next report wait"
+
+
+@pytest.mark.anyio
+async def test_a_host_who_keeps_seeking_still_moves_the_room():
+    """Dropping reports must never drop commands: only the heartbeat waits."""
+    hub, room, sender = fresh_room()
+    await hub.handle_command(room, room.host_id, JamCommand(type="add", listings=[make_listing(1, duration=300)]), sender)
+    for seconds in (20, 40, 60):
+        await hub.handle_command(room, room.host_id, JamCommand(type="seek", seconds=seconds), sender)
+        assert room.position_seconds == seconds

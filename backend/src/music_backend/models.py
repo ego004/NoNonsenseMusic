@@ -529,6 +529,10 @@ class JamState(BaseModel):
     queue: list[JamQueueEntry]
     # Two host settings, off by default: every member hears the room's song, in step, and controls it.
     # only_host_plays: the room plays on the host's device alone (friends in one room); every other member's player
+    # A song that has just begun starts a beat after the room says so (services/jam.py START_LEAD): the seconds left
+    # of it, 0 once it runs, while paused and for a seek, a pause or a play. position_seconds holds at 0 until then.
+    # Older apps do not know it and start the song when it is loaded, as they always did.
+    starts_in: float = 0.0
     # follows without sound. only_host_controls: members may only add songs to the end of the queue.
     only_host_plays: bool = False
     only_host_controls: bool = False

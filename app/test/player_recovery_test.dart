@@ -182,6 +182,52 @@ void main() {
     jam.leaveLocally();
   });
 
+  /// A jam room playing [copy]'s song 'a' that [startsIn] seconds from now starts (a song that has just begun), as the
+  /// server describes it; [position] is where the room is when the song is ready, if its beat has passed.
+  Map<String, dynamic> beatRoom({required double startsIn, double position = 0}) => {
+        'room_id': 'room1', 'code': 'abc12', 'name': null, 'host_id': 'me', 'is_playing': true,
+        'position_seconds': position, if (startsIn > 0) 'starts_in': startsIn,
+        'members': [{'user_id': 'me', 'username': 'kai'}],
+        'current': {'entry_id': 'e1', 'listing': copy('jiosaavn', 'a').toJson(), 'copies': <Object>[]},
+        'queue': <Object>[],
+      };
+
+  test("a song loaded before the room's beat waits for it, and plays from 0:00 when it comes (19 Dec)", () async {
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    final jam = JamSession(connect: (_) async => FakeLink())
+      ..player = p
+      ..me = 'me';
+    server.room = beatRoom(startsIn: 0.8);
+    expect(await jam.start(), isNull);
+    await settle();
+    expect(audio.loaded.map((u) => u.path), ['/jiosaavn/a.m4a'], reason: 'it loads at once: the wait is for the beat, not the load');
+    expect(audio.playing, isFalse, reason: 'ready, but the room has not started');
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    await settle();
+    expect(audio.playing, isFalse, reason: 'half the beat is left');
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    await settle();
+    expect(audio.playing, isTrue, reason: 'the beat has come');
+    expect(audio.pos, Duration.zero, reason: 'from the start of the song, with no seek');
+    expect(await PlaybackLog.read(), contains('jam: ready in'));
+    jam.leaveLocally();
+  });
+
+  test('a song loaded after the beat starts where the room is, as it always did', () async {
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    final jam = JamSession(connect: (_) async => FakeLink())
+      ..player = p
+      ..me = 'me';
+    server.room = beatRoom(startsIn: 0, position: 5);
+    expect(await jam.start(), isNull);
+    await settle();
+    expect(audio.playing, isTrue, reason: 'nothing to wait for');
+    expect(audio.pos.inSeconds, inInclusiveRange(5, 6), reason: "at the room's playhead");
+    jam.leaveLocally();
+  });
+
   test('a song cut off mid-way is picked up again at the same second from a new link, before any other copy is tried',
       () async {
     final p = Player(audio: audio, fetches: fetches);

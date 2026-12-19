@@ -20,6 +20,7 @@ pause or seek its own player), and they are the same in both apps.
 | `current` | the song playing: an entry (`entry_id`, `listing`, `copies`, the song's other copies, best first) |
 | `queue` | the entries after it |
 | `is_playing`, `position_seconds` | the playhead (below) |
+| `starts_in` | seconds until a song that has just begun starts ("The start beat"); 0 otherwise |
 | `only_host_plays` | the host's device alone makes sound; the others follow silently |
 | `only_host_controls` | members may only add songs to the end of the queue |
 
@@ -81,6 +82,25 @@ messages a minute. The server closes a socket that has said nothing for 30 s.
 **Keeping the socket open.** An app sends `ping` when it has sent nothing for 25 s. The host's position reports, every
 15 s while the room plays, keep its socket open on their own. No other timer.
 
+## The start beat
+
+A song that begins from its start (Next, Previous to another song, the song ending, Play on a song, a jump, a song added
+to an empty room) does not start the moment the server takes the command. Every device first has to load it (a stream
+address, then the first bytes: 1 to 3 s), and with the clock running from the command each started where the clock had
+got to, so everyone missed the opening seconds, each a different amount (reported 19 Dec). Now the server starts the
+clock `START_LEAD` = 2 s later: `position_seconds` is 0 and `starts_in` says how much of the 2 s is left.
+
+An app that has loaded the song before then holds it, and plays it from 0:00 when the beat comes, so every device starts
+together (within the time each message took to arrive). An app that is ready after the beat starts where the room is, as
+before. The playhead, as the app counts it, is `position_seconds - starts_in` at arrival: below 0 until the beat, 0:00
+on it. A pause in the beat holds the song at its start; a seek, a pause, a play, and Previous that only restarts the
+same song have no beat (every device has the song). A jam started or joined with a song on screen has none either: that
+song is already playing.
+
+The beat is 2 s, under the apps' 2.5 s seek tolerance, so an app from before it (which starts when ready) is at most 2 s
+ahead of the others and is not pulled back. The Windows and Android apps write how long each song took to be ready into their playback
+log (Settings, Copy Playback Log), to tune the 2 s from real loads.
+
 ## How an app follows the room
 
 On every `state` and `position` message, in this order:
@@ -88,11 +108,33 @@ On every `state` and `position` message, in this order:
 1. The room has no song: forget the entry loaded; pause the player if it plays.
 2. A new entry (not the one loaded): when the player already plays that copy (the same listing), it keeps playing it,
    with no reload; otherwise it loads the entry (its listing first, its copies as fallbacks), playing or paused as the
-   room is. The song starts at the playhead as it is when the song is ready, not as it was when the load began.
+   room is. The song starts at the playhead as it is when the song is ready, not as it was when the load began; a song
+   with a beat still to come is held until it (above), and later messages do not start it early.
 3. The same entry: play or pause to match the room. While the song loads, the load starts it or not.
 4. Not loading, and more than 2.5 s from the playhead: seek to the playhead.
 
 A member's player is muted while `only_host_plays` is on or the member turned Play here off; the host's never is.
+
+## Controls take effect at once
+
+Pause, Play and a seek pressed on a device move that device's player at once, and are sent to the room; the room's answer
+then agrees with what the device already did, so nothing happens twice. Before (reported 19 Dec) a press did nothing for
+a round trip, and a second press sent the same command again. A control the server refuses (`error`, for instance when
+the host has just taken the controls) makes the device follow the room again. Skip, Previous and a jump wait for the
+room: which song comes next is the room's to say.
+
+## A report that crossed a control
+
+The host's app reports its place every 15 s. One sent just before it heard of a seek or a skip arrives after it, with the
+place from before; taken at its word it put the room back, and the seek was undone for everyone. The server stamps the
+moment a command last moved the playhead (`moved_at`) and drops a host report that arrives within `STALE_REPORT` = 3 s of
+it: a report is a correction and the next comes in 15 s. Commands are never dropped, only the report.
+
+## The next songs are made ready
+
+A device's own queue holds only the room's current song, so the apps' usual "make the next songs ready" saw nothing in a
+jam: every skip loaded a song cold (1 to 3 s), and the room waited for the slowest device. Each app now asks for the
+audio links of the room's next two songs when they change (not on every message), as it does for its own queue.
 
 ## The song ends
 
@@ -199,6 +241,9 @@ own test server on CI, with songs made on the runner: no internet).
 10. Reconnect: after a dropped socket the app follows the room as it is now.
 11. The room gone: the app leaves the jam and says why; removed by the host: told at once.
 12. Only I control playback: a member's controls are not sent and are explained; adds go to the end.
+13. The start beat: a song that has just begun has `starts_in` > 0 and its playhead at 0; a device that loaded it sooner
+    holds it, then plays from 0:00 on the beat; one that loaded later starts where the room is; a seek, pause or play
+    has no beat.
 
 ## Traffic at rest
 

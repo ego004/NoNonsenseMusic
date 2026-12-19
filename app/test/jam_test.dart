@@ -22,6 +22,7 @@ Map<String, dynamic> roomJson({
   List<Map<String, dynamic>> queue = const [],
   bool playing = true,
   double position = 0,
+  double startsIn = 0,
   String? name,
   List<(String, String)> members = const [('me', 'kai'), ('u2', 'sam')],
   String id = 'room1',
@@ -35,6 +36,7 @@ Map<String, dynamic> roomJson({
       'current': current,
       'is_playing': playing,
       'position_seconds': position,
+      if (startsIn > 0) 'starts_in': startsIn,
       'queue': queue,
     };
 
@@ -70,6 +72,8 @@ class FakePlayer implements JamPlayer {
   void jamFollowPlaying(bool playing) => calls.add('playing $playing');
   @override
   void jamFollowSeek(double seconds) => calls.add('seek ${seconds.round()}');
+  @override
+  void jamWarm(List<Listing> next) => calls.add('warm ${[for (final l in next) l.id].join(',')}');
   @override
   void jamSay(String text) => calls.add('say $text');
   bool silent = false;
@@ -312,6 +316,30 @@ void main() {
       expect(jam.playhead, 20);
     });
 
+    test("8b. a song that has just begun starts on a beat: the room's clock reads below 0:00 until then, then runs (19 Dec)",
+        () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a')), startsIn: 1.5));
+      expect(player.loadedAt, closeTo(-1.5, 0.15), reason: 'the load is told the song has not started: it holds until the beat');
+      expect(jam.untilStart, closeTo(1.5, 0.15));
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(jam.playhead, closeTo(-0.9, 0.15), reason: 'the beat is counting down');
+      expect(jam.untilStart, closeTo(0.9, 0.15));
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(jam.playhead, closeTo(0.2, 0.2), reason: 'then the room runs from 0:00');
+      expect(jam.untilStart, 0);
+      // a state that says the beat is over, or a server that does not know about beats, changes nothing for the clock
+      await push(stateMessage(roomJson(host: 'u2', current: entry('e1', listing('a')), position: 40)));
+      expect(jam.playhead, closeTo(40, 0.2));
+      expect(jam.untilStart, 0);
+    });
+
+    test('8c. an older server sends no beat: the song starts where the room is when it is loaded, as before', () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a')), position: 0));
+      expect(jam.untilStart, 0);
+      expect(jam.playhead, closeTo(0, 0.2));
+      expect(player.loadedAt, closeTo(0, 0.2));
+    });
+
     test("9. the room's song comes with its other copies to fall back on, and an add sends the song's copies", () async {
       final withCopies = entry('e1', listing('a'))..['copies'] = [listing('b').toJson(), listing('c').toJson()];
       await joinAsMember(roomJson(host: 'u2', current: withCopies));
@@ -384,6 +412,55 @@ void main() {
       await pumpEventQueue();
       expect((again.inJam, again.ended), (false, jamEndedNotice));
       expect((await SharedPreferences.getInstance()).getString('jamRoom'), isNull);
+    });
+
+    test('14. the room\'s next two songs are made ready on every device, once, as they become known', () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a')),
+          queue: [entry('e2', listing('b')), entry('e3', listing('c')), entry('e4', listing('d'))]));
+      expect(player.calls.where((c) => c.startsWith('warm')), ['warm b,c'],
+          reason: 'their audio links looked up before anyone presses skip: a song then starts in a fraction of a second');
+      await push(stateMessage(roomJson(host: 'u2', current: entry('e1', listing('a')),
+          queue: [entry('e2', listing('b')), entry('e3', listing('c')), entry('e4', listing('d'))], position: 30)));
+      expect(player.calls.where((c) => c.startsWith('warm')), ['warm b,c'], reason: 'the same two again: not asked twice');
+      await push(stateMessage(roomJson(host: 'u2', current: entry('e1', listing('a')),
+          queue: [entry('e3', listing('c')), entry('e4', listing('d'))])));
+      expect(player.calls.where((c) => c.startsWith('warm')).last, 'warm c,d', reason: 'one was removed: the next two are asked');
+      await push(stateMessage(roomJson(host: 'u2', current: entry('e1', listing('a')))));
+      expect(player.calls.where((c) => c.startsWith('warm')).length, 2, reason: 'an empty queue has nothing to make ready');
+    });
+
+    test('15. Pause, Play and a seek take effect on this device at once, and the room confirms them', () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a')), position: 20));
+      player.calls.clear();
+      jam.setPlaying(false);
+      expect(player.calls, ['playing false'], reason: 'before the server has answered: no wait for a round trip');
+      jam.setPlaying(true);
+      jam.seek(90);
+      expect(player.calls, ['playing false', 'playing true', 'seek 90']);
+      expect(sent().map((m) => m['type']).toList().sublist(sent().length - 3), ['pause', 'play', 'seek']);
+      player.calls.clear();
+      player.isPlaying = true;                      // what the real player is after those three calls
+      player.position = 90.2;
+      await push(stateMessage(roomJson(host: 'u2', current: entry('e1', listing('a')), position: 90)));
+      expect(player.calls, isEmpty, reason: 'the echo agrees with what this device already did: nothing happens twice');
+    });
+
+    test('15. a control the server refuses puts this device back with the room', () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a')), position: 20));
+      player.isPlaying = true;                      // what this device plays, as the room does
+      jam.setPlaying(false);                        // this device pauses at once...
+      player.isPlaying = false;
+      player.calls.clear();
+      await push(jsonEncode({'type': 'error', 'detail': 'You are not in this room.'}));
+      expect(player.calls, contains('playing true'), reason: '...and the refusal brings it back to the room, which still plays');
+    });
+
+    test('15. a member held out of the controls is not moved by them', () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a')))..['only_host_controls'] = true);
+      player.calls.clear();
+      jam.setPlaying(false);
+      jam.seek(50);
+      expect(player.calls, ['say ${JamSession.lockedNotice}', 'say ${JamSession.lockedNotice}'], reason: 'nothing sent, nothing moved');
     });
 
     test("12. while the host controls the jam a member's play, skip and seek are not sent, and Play adds to the end",

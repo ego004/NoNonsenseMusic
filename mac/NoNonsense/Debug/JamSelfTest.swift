@@ -66,8 +66,10 @@ extension SelfTest {
 
             // 3. The host's ⏯: the room and the player
             player.togglePlayPause()
+            check("15. ⏯ takes effect on this Mac at once, before the room has answered", !player.isPlaying && jam.state?.isPlaying == true)
             check("3. ⏯ by the host pauses the room and the player", await until(5) { jam.state?.isPlaying == false && !player.isPlaying })
             player.togglePlayPause()
+            check("15. …and so does Play", player.isPlaying && jam.state?.isPlaying == false)
             check("3. …and plays both again", await until(5) { jam.state?.isPlaying == true && player.isPlaying })
 
             // the other member: a second account, joined with the code, with its own socket
@@ -93,6 +95,15 @@ extension SelfTest {
             other.send(["type": "add", "listings": [json(b)]])
             _ = await until(3) { jam.state?.queue.first?.listing.key == b.key }
             other.send(["type": "skip"])
+            // 13. a song that has just begun starts a beat after the room says so, for every device to load it first
+            // (docs/jam.md, "The start beat"): while the beat runs this Mac has it loaded and held, not playing
+            var heldInTheBeat = false
+            _ = await until(3) {
+                guard jam.untilStart > 0.1, player.playingListing?.key == b.key else { return false }
+                heldInTheBeat = !player.isPlaying && player.jamBeatPending
+                return true
+            }
+            check("13. a song that has just begun is held for the room's beat, not played at once", heldInTheBeat)
             check("5. a member's Next plays the room's next song here", await until(8) {
                 player.playingListing?.key == b.key && player.isPlaying && !player.isBuffering })
             // Previous in a song's first 3 s by the room's clock: the seek puts the room at 0 first, both on this socket
