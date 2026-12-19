@@ -29,11 +29,12 @@ REPO = "https://github.com/ego004/NoNonsenseMusic"
 
 
 def plain_notes(notes_file: Path) -> str:
-    """The "What's new" section as plain text: bullets as lines, Markdown marks gone."""
-    text = notes_file.read_text(encoding="utf-8")
-    match = re.search(r"## What's new\n(.*?)(?=\n## )", text, re.S)
-    section = match.group(1) if match else ""
-    lines = [re.sub(r"^- ", "", line).replace("`", "").replace("›", ">") for line in section.splitlines() if line.strip()]
+    """The notes above "## Downloads" as plain text, as the other feeds take them (make-update-feeds.py notes_of):
+    headings and bullets as lines, Markdown marks gone. It read only a section titled "What's new" before, and a
+    release whose sections were named for what they hold (Faster, Search, Fixes) got no notes at all (18 Dec)."""
+    text = notes_file.read_text(encoding="utf-8").split("\n## Downloads", 1)[0]
+    lines = [re.sub(r"^(#+ |- )", "", line).replace("**", "").replace("`", "").replace("›", ">")
+             for line in text.splitlines() if line.strip()]
     return "\n".join(lines)
 
 
