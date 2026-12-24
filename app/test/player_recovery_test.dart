@@ -28,6 +28,7 @@ class FakeAudio extends ja.AudioPlayer {
   final _states = StreamController<ja.PlayerState>.broadcast();
   final loaded = <Uri>[];
   final onDisk = <bool>[]; // for each file given, whether it was there
+  final seeks = <Duration>[]; // where it was told to go
   Future<void>? holdFirst; // the first load returns only when this completes
   Duration pos = Duration.zero;
   Duration? dur = const Duration(seconds: 224);
@@ -61,9 +62,13 @@ class FakeAudio extends ja.AudioPlayer {
   @override
   Future<void> pause() async => _playing = false;
   @override
-  Future<void> seek(Duration? position, {int? index}) async => pos = position ?? Duration.zero;
+  Future<void> seek(Duration? position, {int? index}) async {
+    pos = position ?? Duration.zero;
+    seeks.add(pos);
+  }
   @override
-  Future<void> setVolume(double volume) async {}
+  Future<void> setVolume(double volume) async => heardAt = volume;
+  double? heardAt; // how loud it is
   @override
   Future<void> stop() async => _playing = false;
   @override
@@ -76,11 +81,24 @@ class AppServer extends http.BaseClient {
   final events = <String>[];
   final plays = <String>[]; // each /play asked, with its query: "?serve_fresh=true" is a new link asked for
   Map<String, dynamic>? room;
+  bool down = false; // no network: every request fails as the phone's does
+  final gone = <String>{}; // copies the source has no more
+  final slow = <String, Completer<void>>{}; // copies whose address comes only when the test says
+  List<Listing> others = const []; // what /copies finds
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final path = request.url.path;
+    if (down) {
+      if (path.startsWith('/play/')) plays.add('$path (no network)');
+      throw http.ClientException('Failed host lookup', request.url);
+    }
+    if (gone.any(path.endsWith)) {
+      plays.add('$path (gone)');
+      return http.StreamedResponse(Stream.value(utf8.encode('{"detail": "gone"}')), 404, request: request);
+    }
     if (path.startsWith('/play/')) {
+      await slow[path.split('/').last]?.future;
       plays.add('$path${request.url.hasQuery ? '?${request.url.query}' : ''}');
       return http.StreamedResponse(const Stream.empty(), 302,
           headers: {'location': 'http://audio.test${path.substring('/play'.length)}.m4a'}, request: request);
@@ -90,6 +108,7 @@ class AppServer extends http.BaseClient {
     final (status, answer) = switch (path) {
       '/ws-ticket' => (200, {'ticket': 't', 'expires_in': 30}),
       '/jam' => (201, room),
+      '/copies' => (200, {'listings': [for (final l in others) l.toJson()]}),
       _ => (200, <String, dynamic>{}),
     };
     return http.StreamedResponse(Stream.value(utf8.encode(jsonEncode(answer))), status,
@@ -121,6 +140,7 @@ void main() {
     fetches = AudioDownloads(cache: AudioCache(dir)..limitMB = 0, fetcher: RangeFetcher(host, retryDelay: Duration.zero));
   });
   tearDown(() async {
+    Player.networkWaits = Player.usualWaits;
     Player.loadTimeout = const Duration(seconds: 15);
     await PlaybackLog.read(); // the last lines are written before the folder goes
     PlaybackLog.folder = null;
@@ -288,6 +308,106 @@ void main() {
     expect(audio.pos, const Duration(seconds: 110));
   });
 
+  test('a first copy that will not load starts the next one at 0:00, not where the song before it was (24 Dec)', () async {
+    final player = Player(audio: audio, fetches: fetches);
+    addTearDown(player.dispose);
+    server.gone.add('/bad');
+    final before = copy('jiosaavn', 'before'), bad = copy('jiosaavn', 'bad');
+    player.play([
+      Track(before, [before]),
+      Track(bad, [bad, copy('jiosaavn', 'good')]),
+    ], startAt: 0, source: 'test');
+    await pumpEventQueue();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await pumpEventQueue();
+    audio.pos = const Duration(seconds: 100); // the player still says this while the next song's copy fails to load
+    player.next();
+    await pumpEventQueue();
+    expect(audio.loaded.last.path, '/jiosaavn/good.m4a');
+    expect(audio.seeks, isEmpty, reason: 'the song starts at its beginning');
+    expect(server.plays.where((p) => p.contains('serve_fresh')), isEmpty, reason: 'nothing was cut off: no second try');
+  });
+
+  group('while the next song\'s address is on its way (24 Dec)', () {
+    late Player player;
+    late double loud;
+    setUp(() async {
+      player = Player(audio: audio, fetches: fetches);
+      addTearDown(player.dispose);
+      loud = audio.heardAt!;
+      final first = copy('jiosaavn', 'first'), second = copy('jiosaavn', 'second');
+      server.slow['second'] = Completer();
+      player.play([Track(first, [first]), Track(second, [second])], startAt: 0, source: 'test');
+      await pumpEventQueue();
+      audio.send(ja.ProcessingState.ready, playing: true);
+      await pumpEventQueue();
+      audio.pos = const Duration(seconds: 100);
+      server.events.clear();
+      player.next();
+      await pumpEventQueue();
+    });
+
+    test('the song before it is silent, and the new one is at 0:00; then it sounds', () async {
+      expect(audio.heardAt, 0);
+      expect(player.position, 0, reason: 'the bar, the lyrics and the lock screen say where this song is');
+      server.slow['second']!.complete();
+      await pumpEventQueue();
+      expect(audio.loaded.last.path, '/jiosaavn/second.m4a');
+      expect(audio.heardAt, loud);
+    });
+
+    test('⏮ goes back to the song before it, not to the start of that one', () async {
+      await player.previous();
+      await pumpEventQueue();
+      expect(player.current!.id, 'jiosaavn:first');
+      expect(audio.seeks, isEmpty);
+    });
+
+    test('moved along the bar meanwhile, it starts there', () async {
+      player.seek(40);
+      expect(player.position, 40);
+      expect(audio.seeks, isEmpty, reason: 'the song before it is not moved');
+      server.slow['second']!.complete();
+      await pumpEventQueue();
+      expect(audio.seeks, [const Duration(seconds: 40)]);
+    });
+
+    test('paused meanwhile, it is ready and paused', () async {
+      audio.play();
+      player.togglePlayPause();
+      server.slow['second']!.complete();
+      await pumpEventQueue();
+      expect(audio.loaded.last.path, '/jiosaavn/second.m4a');
+      expect(audio.playing, isFalse);
+    });
+
+    test('pausing does not count it as played', () async {
+      server.events.clear();
+      audio.send(ja.ProcessingState.ready, playing: false); // what the player says of the song it still holds
+      await pumpEventQueue();
+      expect(server.events, isNot(contains('play')));
+    });
+  });
+
+  test('stopped after three songs that would not play, play tries the song shown, never the one that played before',
+      () async {
+    final player = Player(audio: audio, fetches: fetches);
+    addTearDown(player.dispose);
+    final songs = [for (final id in ['good', 'x1', 'x2', 'x3']) copy('jiosaavn', id)];
+    server.gone.addAll(['/x1', '/x2', '/x3']);
+    player.play([for (final l in songs) Track(l, [l])], startAt: 0, source: 'test');
+    await pumpEventQueue();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await pumpEventQueue();
+    player.next();
+    await pumpEventQueue(times: 200);
+    expect(player.message, startsWith('Stopped'));
+    server.gone.clear();
+    player.togglePlayPause();
+    await pumpEventQueue();
+    expect(audio.loaded.last.path, '/jiosaavn/x3.m4a');
+  });
+
   test('a copy chosen by hand after a cut is picked up again if it is cut too: the old cut says nothing of it', () async {
     final p = Player(audio: audio, fetches: fetches);
     addTearDown(p.dispose);
@@ -322,6 +442,99 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(audio.loaded.map((u) => u.path), ['/jiosaavn/a.m4a', '/jiosaavn/b.m4a']);
     expect(p.message, "That JioSaavn copy didn't load. Playing another JioSaavn copy.");
+  });
+
+  Track song(String id, [List<String> others = const []]) =>
+      Track(copy('jiosaavn', id), [copy('jiosaavn', id), for (final o in others) copy('jiosaavn', o)], choosingVersion: false);
+
+  test('with the network gone for a moment the song waits for it, and plays: nothing is skipped (24 Dec)', () async {
+    Player.networkWaits = const [Duration(milliseconds: 20), Duration(milliseconds: 20), Duration(milliseconds: 200)];
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    server.down = true;
+    unawaited(p.play([song('a', ['b']), song('next')]));
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(server.plays, ['/play/jiosaavn/a (no network)', '/play/jiosaavn/b (no network)', '/play/jiosaavn/a (no network)'],
+        reason: 'the copies take turns: one source can be out of reach while another answers');
+    expect((p.current?.id, p.isBuffering, p.message), ('jiosaavn:a', true, 'No connection. Trying again…'));
+    server.down = false;
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(audio.loaded.map((u) => u.path), ['/jiosaavn/b.m4a']);
+    expect((p.current?.id, audio.playing), ('jiosaavn:a', true), reason: 'the same song');
+  });
+
+  test('with no network at all it stops on the song and keeps its place; play tries again', () async {
+    Player.networkWaits = const [Duration(milliseconds: 10)];
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    unawaited(p.play([song('a'), song('next')]));
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
+    await settle();
+    server.down = true;
+    audio.pos = const Duration(seconds: 95);
+    audio.send(ja.ProcessingState.completed, playing: true); // the stream ended at 1:35
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect((p.current?.id, p.isPlaying, p.isBuffering, p.message),
+        ('jiosaavn:a', false, false, 'No connection. Press play to try again.'));
+    expect(p.position, 95);
+
+    server.down = false;
+    audio.pos = Duration.zero;
+    p.togglePlayPause();
+    await settle();
+    expect((p.current?.id, audio.playing, audio.pos), ('jiosaavn:a', true, const Duration(seconds: 95)));
+  });
+
+  test('play pressed while it waits for the network tries at once', () async {
+    Player.networkWaits = const [Duration(seconds: 30)];
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    server.down = true;
+    unawaited(p.play([song('a')]));
+    await settle();
+    expect((p.isBuffering, audio.playing), (true, false));
+    server.down = false;
+    p.togglePlayPause();
+    await settle();
+    expect(audio.loaded.map((u) => u.path), ['/jiosaavn/a.m4a']);
+    expect((audio.playing, p.isBuffering), (true, false));
+  });
+
+  test('another song chosen while one waits for the network plays, and the waiting one says nothing', () async {
+    Player.networkWaits = const [Duration(milliseconds: 60)];
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    server.down = true;
+    unawaited(p.play([song('a')]));
+    await settle();
+    server.down = false;
+    unawaited(p.play([song('c')]));
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(audio.loaded.map((u) => u.path), ['/jiosaavn/c.m4a']);
+    expect((p.current?.id, p.isBuffering), ('jiosaavn:c', false));
+  });
+
+  test('a song whose only copy is gone plays from another the server finds, before it is given up on (24 Dec)', () async {
+    server
+      ..gone.add('/a')
+      ..others = [copy('jiosaavn', 'found')];
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    unawaited(p.play([song('a'), song('next')]));
+    await settle();
+    expect(audio.loaded.map((u) => u.path), ['/jiosaavn/found.m4a']);
+    expect((p.current?.id, p.playingListing?.id), ('jiosaavn:a', 'found'));
+    expect(await PlaybackLog.read(), contains('another copy found: jiosaavn found'));
+  });
+
+  test('when the server knows no other copy, the next song plays, with a word', () async {
+    server.gone.add('/a');
+    final p = Player(audio: audio, fetches: fetches);
+    addTearDown(p.dispose);
+    unawaited(p.play([song('a'), song('next')]));
+    await settle();
+    expect((p.current?.id, p.message), ('jiosaavn:next', "Couldn't play “Regardless”."));
   });
 
   test('a copy that failed playing from its fetched file is fetched again, with a new link; never the deleted file',

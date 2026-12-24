@@ -32,8 +32,8 @@ class Entry {
   final bool autoplay;
 
   Entry(this.track, this.n, this.key, {this.queued = false, this.atEnd = false, this.autoplay = false});
-  Entry copyWith({double? n, bool? autoplay}) =>
-      Entry(track, n ?? this.n, key, queued: queued, atEnd: atEnd, autoplay: autoplay ?? this.autoplay);
+  Entry copyWith({Track? track, double? n, bool? autoplay}) =>
+      Entry(track ?? this.track, n ?? this.n, key, queued: queued, atEnd: atEnd, autoplay: autoplay ?? this.autoplay);
 }
 
 int _keys = 0;
@@ -152,6 +152,9 @@ class PlayQueue {
   void moveTo(int i) {
     if (i >= 0 && i < entries.length) index = i;
   }
+
+  /// The playing song has [more] copies than were known: they come after its own.
+  void addCopies(List<Listing> more) => entries[index] = entries[index].copyWith(track: entries[index].track.withCopies(more));
 
   /// Play Next: right after the current song, in the user's order so it stays there when shuffle goes off.
   void insertNext(Track track) {

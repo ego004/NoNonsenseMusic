@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart' as ja;
 import 'package:nononsense/core/api.dart';
 import 'package:nononsense/core/audio_cache.dart';
 import 'package:nononsense/core/audio_download.dart';
@@ -69,6 +70,8 @@ void main() {
     final p = Player(audio: audio, fetches: fetches);
     addTearDown(p.dispose);
     unawaited(p.play([song('a'), song('b'), song('c')], startAt: 1));
+    await settle();
+    audio.send(ja.ProcessingState.ready, playing: true);
     await settle();
     audio.pos = const Duration(seconds: 10);
 

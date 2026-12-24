@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show File, FileSystemException, Platform;
+import 'dart:io' show File, FileSystemException, Platform, SocketException, TlsException;
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart' as ja;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -67,7 +68,6 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   /// Settings › Playback › Autoplay, applied by Settings: on by default.
   static bool autoplay = true;
-  static bool autoplaySkipsRecent = true;
 
   final _autoplay = Autoplay();
   final AudioCache _cache;
@@ -77,6 +77,14 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// How long the player may take to open a copy before it counts as one that will not load.
   @visibleForTesting
   static Duration loadTimeout = const Duration(seconds: 15);
+
+  /// The waits between tries at a song when the network fails, not the copy: ~30 s, about what a phone needs to go from
+  /// wifi to mobile data or through a tunnel.
+  static const usualWaits = [
+    Duration(milliseconds: 400), Duration(seconds: 1), Duration(seconds: 2), Duration(seconds: 4), Duration(seconds: 8), Duration(seconds: 15),
+  ];
+  @visibleForTesting
+  static List<Duration> networkWaits = usualWaits;
 
   /// The file the loaded audio plays from (a download or a cached song), or null when it streams from the network. A
   /// file that will not play is deleted and the song is loaded again from the network.
@@ -92,7 +100,10 @@ class Player extends ChangeNotifier implements JamPlayer {
   int _heading = 1;
   int _loads = 0; // each load's number: news about a replaced copy is ignored
   bool _loading = false;
+  bool _given = false; // the copy being loaded was handed to the player: what it says before that is of the last one
   bool _ready = false; // the loaded copy has been ready: a "completed" before that is the replaced copy's
+  double _startsAt = 0; // where the copy being loaded will start: the song's place until it is ready
+  bool _hushed = false; // the song before this one, silent while this one's address is looked up
   // How long the loaded copy has really played, from _heardFrom (its start or the last seek). A copy that "finishes" far
   // sooner than its length did not play: Windows takes a fragmented MP4 with an edit list (YouTube Music's) as already
   // over, jumps to its end and reports it finished, which moved on to the next song without a word
@@ -104,27 +115,31 @@ class Player extends ChangeNotifier implements JamPlayer {
   // (that link or copy is bad); one that played on past that was a second blip, and is picked up again.
   double? _cutAt;
   double _pickedUpAt = -1000;
+  int _networkTries = 0; // tries at the current song that the network failed
+  bool _waiting = false; // for the network, between two of them
+  bool _askedForCopies = false; // the server was asked for other copies of the current song
 
   /// [audio] and [fetches]: tests give fakes; the app uses the system's player and the shared cache.
   Player({ja.AudioPlayer? audio, AudioDownloads? fetches})
       : _audio = audio ?? ja.AudioPlayer(audioPipeline: AndroidSound.available ? AndroidSound.shared.pipeline : null),
         _fetches = fetches ?? AudioDownloads.shared,
         _cache = (fetches ?? AudioDownloads.shared).cache {
-    _audio.setVolume(gain(volume));
+    _applyVolume();
     _subs.add(_audio.playerStateStream.listen((st) {
       final playing = st.playing && st.processingState != ja.ProcessingState.completed;
-      final buffering = st.playing && (st.processingState == ja.ProcessingState.loading || st.processingState == ja.ProcessingState.buffering);
+      final buffering = _waiting ||
+          st.playing && (st.processingState == ja.ProcessingState.loading || st.processingState == ja.ProcessingState.buffering);
       playing ? _heard.start() : _heard.stop();
       if (playing != isPlaying || buffering != isBuffering) _set(() { isPlaying = playing; isBuffering = buffering; });
-      if (st.processingState == ja.ProcessingState.ready && !_ready) {
+      if (st.processingState == ja.ProcessingState.ready && _given && !_ready) {
         _ready = true;
         _heard.reset(); // heard from when it can be: not while it opened
-      }
-      if (st.processingState == ja.ProcessingState.ready && !_reported) {
         // the run of failures ends once a song is heard (_ended, _skipIfPlaying), not here: a copy can load and still
         // not play
-        _reported = true;
-        _report('play', current, 0);
+        if (!_reported) {
+          _reported = true;
+          _report('play', current, 0);
+        }
       }
       // while a load runs, "completed" is the previous copy's state, not news: acting on it skipped the song loading.
       // Nor after it, until the new copy has been ready: Windows' player still reported the replaced copy's "completed"
@@ -149,8 +164,11 @@ class Player extends ChangeNotifier implements JamPlayer {
     return t == null ? null : t.listings[_copy.clamp(0, t.listings.length - 1)];
   }
 
+  /// Until the song's own audio is ready, where it will start: the player still gives the place of the song before it,
+  /// which the bar, the lyrics and the lock screen showed for this one (24 Dec).
   @override
-  double get position => _restoredAt ?? _audio.position.inMilliseconds / 1000;
+  double get position => _restoredAt ?? (_ready ? _audio.position.inMilliseconds / 1000 : _startsAt);
+
   /// The playing copy's length: its audio's, but never past its listed length + 1 s. Apple's player reports YouTube's
   /// AAC files at about twice their length (Blinding Lights, 3:20, showed 6:42 left); the listing's length is the
   /// song's.
@@ -170,11 +188,15 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   // MARK: queue
 
+  /// How many times something was chosen to play: songs asked for before the last of them are not played (core/start.dart).
+  int choices = 0;
+
   /// [wholeList]: a list's own Play or Shuffle button. In a jam it plays the list (up to 50 songs) for the room; every
   /// other call is a tap on one song and plays just that one.
   Future<void> play(List<Track> tracks,
       {int startAt = 0, List<String>? keys, String? source, bool shuffled = false, bool wholeList = false}) async {
     _heading = 1;
+    choices++;
     if (jam != null) {
       if (startAt >= tracks.length) return;
       // the jam says what it did (JamSession.add)
@@ -305,6 +327,8 @@ class Player extends ChangeNotifier implements JamPlayer {
       notifyListeners();
       return;
     }
+    if (!_ready) _startsAt = seconds;
+    if (_loading && !_ready) return notifyListeners(); // still opening: it starts here (_load)
     _heard.reset();
     _heardFrom = seconds;
     _audio.seek(Duration(milliseconds: (seconds * 1000).round()));
@@ -359,7 +383,7 @@ class Player extends ChangeNotifier implements JamPlayer {
       final v = p.getDouble(_volumeKey);
       if (v != null) {
         volume = v.clamp(0, 1);
-        _audio.setVolume(_jamSilent ? 0 : gain(volume));
+        _applyVolume();
       }
       final bm = p.getDouble(_beforeMuteKey);
       if (bm != null) {
@@ -382,7 +406,7 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// [v] is the slider's place, 0…1; the player is given [gain] of it.
   void setVolume(double v) {
     volume = v.clamp(0, 1);
-    _audio.setVolume(_jamSilent ? 0 : gain(volume));
+    _applyVolume();
     _persistVolume();
     notifyListeners();
   }
@@ -394,12 +418,14 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// could be heard through.
   static double gain(double place) => place <= 0 ? 0 : math.pow(place, 5 / 3).toDouble();
 
+  void _applyVolume() => _audio.setVolume(_jamSilent || _hushed ? 0 : gain(volume));
+
   bool _jamSilent = false;
   @override
   void jamSetSilent(bool silent) {
     if (silent == _jamSilent) return;
     _jamSilent = silent;
-    _audio.setVolume(silent ? 0 : gain(volume));
+    _applyVolume();
   }
 
   void setPanel(String p) => _set(() => panel = panel == p ? 'none' : p);
@@ -445,7 +471,7 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// The queue (written when it changes), and the song and second. Not in a jam: that queue is the room's.
   void _keepPlace() {
     if (!_keeps || jam != null || current == null) return;
-    unawaited(_keepSpot(_restoredAt ?? (_loading ? _resumeAt ?? 0 : position)));
+    unawaited(_keepSpot(position));
     final stamp = '${queue.entries.map((e) => e.key).join(',')}|${queue.index}|${queue.isShuffled}|${queue.repeat.name}';
     if (stamp != _keptQueue) {
       _keptQueue = stamp;
@@ -527,7 +553,7 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   @override
   Future<List<Track>> jamRadio(Listing seed, List<Listing> exclude) async =>
-      autoplay ? Catalog.radio(seed, exclude, limit: 10, skipRecent: autoplaySkipsRecent) : const <Track>[];
+      autoplay ? Catalog.radio(seed, exclude, limit: 10) : const <Track>[];
 
   @override
   void jamSay(String text) => _show(text);
@@ -583,7 +609,13 @@ class Player extends ChangeNotifier implements JamPlayer {
     _refetched = false;
     _cutAt = null;
     _pickedUpAt = -1000;
+    _networkTries = 0;
+    _askedForCopies = false;
     currentId.value = t.id;
+    // the song before this one goes silent now, not when this one's address arrives (as on the Mac and the iPhone).
+    // Silent, not paused: the player's "playing" is what the buttons show, and what the new song starts with
+    _hushed = true;
+    _applyVolume();
     _load(t.listings[0]);
     _announce();
     notifyListeners();
@@ -592,15 +624,29 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// Loads [l] and plays it, or leaves it paused with [start] false. [resumeAt] is the second to carry on from when a
   /// copy is chosen in the middle of a song; a second or less, or the last two, start the copy from its beginning.
   Future<void> _load(Listing l, {bool fresh = false, bool start = true, double? resumeAt}) async {
-    final mine = ++_loads;
+    final mine = ++_loads, pauses = _pauses;
     final began = DateTime.now();
     _restoredAt = null;
+    _startsAt = math.max(0, resumeAt ?? _resumeAt ?? 0);
     _loading = true;
-    _ready = false;
+    _given = _ready = false;
+    if (_waiting) _set(() => _waiting = isBuffering = false);
     try {
-      final uri = await _plan(l, fresh: fresh);
+      final Uri uri;
+      try {
+        uri = await _plan(l, fresh: fresh);
+      } catch (e) {
+        if (mine != _loads || !_isNetwork(e)) rethrow;
+        _log('no network: $e');
+        unawaited(_tryAgain(start: start, resumeAt: resumeAt)); // not loading while it waits: play can be pressed
+        return;
+      }
       if (mine != _loads) return; // replaced while asking
+      _networkTries = 0;
       final child = ja.AudioSource.uri(uri);
+      _given = true;
+      _hushed = false;
+      _applyVolume();
       // Bounded, so that a copy the player never finishes opening fails like any other and the next one is tried:
       // Windows' player, given a file that is not there, stayed "loading" with no error, and the song sat at 0:00
       // (15 Oct, #30). Only the player's own opening counts: a slow fetch in _plan is not timed.
@@ -616,7 +662,7 @@ class Player extends ChangeNotifier implements JamPlayer {
       if (mine != _loads) return;
       // The room's song, ready before its beat (docs/jam.md, "The start beat"): held until then, so every device starts
       // it from 0:00 together. A song that is ready after its beat starts where the room is, as it always did.
-      final forRoom = _resumeAt != null;
+      final forRoom = jam != null && _resumeAt != null;
       final loadedIn = DateTime.now().difference(began).inMilliseconds;
       var held = 0;
       if (forRoom) {
@@ -632,10 +678,10 @@ class Player extends ChangeNotifier implements JamPlayer {
       }
       // a copy chosen mid-song (resumeAt) or the room's song in a jam (_resumeAt) carries on from that second; a second
       // or less, or the last two, start from the beginning
-      final at = resumeAt ?? (_resumeAt != null ? jam?.playhead ?? _resumeAt : null);
+      final at = forRoom && resumeAt == null ? jam?.playhead ?? _startsAt : _startsAt;
       _resumeAt = null;
       var from = 0.0;
-      if (at != null && at > 1) {
+      if (at > 1) {
         final length = _audio.duration;
         if (length == null || at < length.inMilliseconds / 1000 - 2) {
           await _audio.seek(Duration(milliseconds: (at * 1000).round()));
@@ -647,7 +693,7 @@ class Player extends ChangeNotifier implements JamPlayer {
       // where the copy starts, as asked, not as read back: Windows' player can still report the replaced copy's place
       // (224 s of a copy that had not started), which made a copy that ended at once look heard to its end (#30)
       _heardFrom = from;
-      if (start && !(jam != null && _startPaused)) _play();
+      if (start && pauses == _pauses && !(jam != null && _startPaused)) _play(); // paused meanwhile: it stays paused
     } catch (e) {
       // why a copy did not load (on the Mac preview, YouTube copies fail with -1 "unknown error")
       final why = e is ja.PlayerException ? 'code ${e.code}, ${e.message}' : e;
@@ -656,10 +702,68 @@ class Player extends ChangeNotifier implements JamPlayer {
       _log('did not load: $why');
       // a file that will not play is deleted and the song fetched again, once, before any other copy is tried
       if (await _refetch(l, start: start, resumeAt: resumeAt)) return;
-      if (mine == _loads) _failed(); // a copy that will not load
+      if (mine == _loads) _failed(paused: pauses != _pauses); // a copy that will not load
     } finally {
       if (mine == _loads) _loading = false;
     }
+  }
+
+  /// The network failed, not a copy or the server's answer.
+  static bool _isNetwork(Object e) => e is http.ClientException || e is SocketException || e is TimeoutException || e is TlsException;
+
+  /// The current song once more after a wait ([networkWaits]), from the next of its copies that has not failed: one source
+  /// can be out of reach while another answers. After the last wait it stops there and keeps the place, so play goes on
+  /// from it. Every copy was blamed, then the song passed over, all within a second of the network going (24 Dec).
+  Future<void> _tryAgain({required bool start, double? resumeAt}) async {
+    final t = current;
+    if (t == null) return;
+    final mine = _loads;
+    _audio.pause(); // the song before this one, if it is still playing
+    if (jam == null) _restoredAt = resumeAt ?? _resumeAt ?? 0; // not loaded: play, pressed now or later, starts it here
+    if (_networkTries >= networkWaits.length) {
+      _networkTries = 0;
+      if (jam != null) return _show("Couldn't play “${t.title}”. The jam plays on.");
+      PlaybackLog.add('  → stopped: no network');
+      return _show('No connection. Press play to try again.');
+    }
+    final wait = networkWaits[_networkTries++];
+    _set(() => _waiting = isBuffering = true);
+    if (_networkTries > 1) _show('No connection. Trying again…');
+    await Future<void>.delayed(wait);
+    if (mine != _loads || t != current) return;
+    _tried.remove(_copy); // the network's fault, not this copy's
+    final n = t.listings.length;
+    _copy = [for (var i = 1; i <= n; i++) (_copy + i) % n].firstWhere((i) => !_tried.contains(i), orElse: () => _copy);
+    _tried.add(_copy);
+    await _load(t.listings[_copy], fresh: resumeAt != null, start: start, resumeAt: resumeAt);
+  }
+
+  /// Every copy known has failed: the server is asked once for others of the same recording (a video taken down is often
+  /// there under another id, or on the other source), before the song is given up on.
+  Future<void> _findCopies(Track t, {required bool start}) async {
+    final mine = ++_loads;
+    _askedForCopies = _loading = true;
+    try {
+      final more = await Catalog.copies(t.listings);
+      if (mine != _loads) return;
+      if (more.isNotEmpty) {
+        queue.addCopies(more);
+        PlaybackLog.add('  → another copy found: ${more.first.source} ${more.first.id}');
+        _copy = t.listings.length;
+        _tried.add(_copy);
+        _refetched = false;
+        return await _load(more.first, start: start, resumeAt: _cutAt);
+      }
+    } catch (e) {
+      if (mine != _loads) return;
+      if (_isNetwork(e)) {
+        _askedForCopies = false;
+        return await _tryAgain(start: start, resumeAt: _cutAt);
+      }
+    } finally {
+      if (mine == _loads) _loading = false;
+    }
+    _failed();
   }
 
   /// The address to play [l] from: its downloaded file, else its cached file, else the network. With the cache on, a
@@ -778,10 +882,11 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// A copy failed: the next copy at once (and the server told, so its cache fetches a fresh link); after the last
   /// copy, the next song. Three songs in a row that will not play stop the player instead of cycling the queue.
   /// [playing]: the copy was meant to be playing, though the player no longer says so (it "finished" too soon).
-  void _failed({bool playing = false}) {
+  /// [paused]: the user paused while it loaded.
+  void _failed({bool playing = false, bool paused = false}) {
     final t = current;
     if (t == null) return;
-    final start = playing || isPlaying || _loading || !_reported;
+    final start = playing || isPlaying || !paused && (_loading || !_reported);
     if (_fromFile != null && !_refetched) {
       // a file that stopped playing: deleted, and the same copy loaded again from the network, once
       unawaited(_refetch(t.listings[_copy], start: start));
@@ -790,10 +895,11 @@ class Player extends ChangeNotifier implements JamPlayer {
     // A song that had been playing and stopped short (a dropped connection, a link that stopped working when the phone
     // left the wifi: YouTube's are tied to the address they were asked from) is picked up again where it stopped, from a
     // new link, before any copy is blamed. It was the next copy from 0:00, or the next song, with no word (the lo-fi
-    // playlist, 18 Dec). A load that failed has no place to carry on from: its position is 0. Nor has a copy that
-    // jumped to its own end (Windows' player, for a fragmented MP4): that is a bad copy, not a cut.
+    // playlist, 18 Dec). A copy that never became ready was not cut (its place was the song's before it, and the next
+    // copy started there: 0:14 into a song nobody had heard, 24 Dec). Nor was a copy that jumped to its own end
+    // (Windows' player, for a fragmented MP4): that is a bad copy.
     final at = position;
-    final cut = at > 3 && at < duration - 3;
+    final cut = _ready && at > 3 && at < duration - 3;
     if (cut) _cutAt = at;
     final failedCopy = t.listings[_copy];
     if (cut && at > _pickedUpAt + 10) {
@@ -819,6 +925,10 @@ class Player extends ChangeNotifier implements JamPlayer {
       _load(t.listings[next], start: start, resumeAt: _cutAt);
       return;
     }
+    if (!_askedForCopies) {
+      unawaited(_findCopies(t, start: start));
+      return;
+    }
     // In a jam a copy failing is this device's alone: the room plays on, and this device waits for the next song
     // (docs/jam.md). A skip here moved the room on for everyone: a member's failure until 12 Oct, the host's until 17 Oct
     if (jam != null) return _show("Couldn't play “${t.title}”. The jam plays on.");
@@ -827,6 +937,7 @@ class Player extends ChangeNotifier implements JamPlayer {
     if (_failuresInARow >= 3) {
       _failuresInARow = 0;
       _pause();
+      _restoredAt = _cutAt ?? 0; // play loads this song again: the player still holds the last one that played
       _show("Stopped: “${t.title}” and the two before it didn't play. Press play to try again.");
       return;
     }
@@ -879,7 +990,7 @@ class Player extends ChangeNotifier implements JamPlayer {
     if (due == null) return;
     final List<Track> songs;
     try {
-      songs = await Catalog.radio(due.seed, due.exclude, skipRecent: autoplaySkipsRecent);
+      songs = await Catalog.radio(due.seed, due.exclude);
     } catch (_) {
       return; // not asked again until the queue's last song changes, or a new queue
     }

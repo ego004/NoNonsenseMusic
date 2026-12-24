@@ -84,7 +84,7 @@ class SearchModel extends ChangeNotifier {
     _own = q.isEmpty || !songsShown ? const [] : matchingSongs(q, [...onScreen, ..._held()]).take(ownLimit).toList();
     if (q.isEmpty) return;
     final others = SearchResult(songs: result.songs.sublist(result.yours), artists: result.artists,
-        albums: result.albums, sources: result.sources);
+        albums: result.albums, sources: result.sources, mix: result.mix);
     result = others.under(_own);
   }
 

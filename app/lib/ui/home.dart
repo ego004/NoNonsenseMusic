@@ -12,17 +12,16 @@ import 'layout.dart';
 import 'playlist_screen.dart' show askName;
 import 'redesign.dart';
 import 'scope.dart';
+import 'start_row.dart';
 
-/// The first screen, laid out as on the Mac: a greeting, then "Jump back in" as a sideways shelf of recently played
-/// covers, the user's playlists, and Liked Songs as compact rows three high. Shelves scroll only sideways; nothing
-/// animates. On a computer (UI v2, 15 Oct) the greeting is one line over the song playing and Up Next (NowHero), and the
-/// playlists are one grid with Liked Songs and Downloads (LibraryShelf).
+/// The first screen, as on the Mac and the iPhone (24 Dec): one row that plays in one tap (StartRow), then the songs you
+/// liked or searched for lately, songs by artists new to you, ones you have not heard for a while, and your library. On a
+/// computer the greeting is one line over the song playing and Up Next (NowHero).
 class Home extends StatelessWidget {
   final void Function(String playlistId) openPlaylist;
-  final VoidCallback? openRecent; // Jump back in's "See all"
   final VoidCallback? openLibrary; // Your Library's "See all"
   final void Function(Collection)? openCollection;
-  const Home({super.key, required this.openPlaylist, this.openRecent, this.openLibrary, this.openCollection});
+  const Home({super.key, required this.openPlaylist, this.openLibrary, this.openCollection});
 
   static String greeting(DateTime t) => t.hour < 5
       ? 'Good night'
@@ -40,8 +39,10 @@ class Home extends StatelessWidget {
       listenable: s.library,
       builder: (context, _) {
         final lib = s.library;
-        final recent = lib.recent.map((x) => x.track).take(20).toList();
-        final liked = lib.liked.map((x) => x.track).toList();
+        // someone who has only played songs, or a server from before GET /home: those stand in
+        final back = [for (final x in lib.back.isEmpty ? lib.recent.take(20) : lib.back) x.track];
+        final missed = [for (final x in lib.missed) x.track];
+        final nothing = lib.recent.isEmpty && lib.liked.isEmpty && lib.playlists.isEmpty;
         final phone = isPhone(context);
         final side = gutter(context);
         // The list itself has no side padding: the shelves scroll to the window's edge, and everything else is
@@ -60,6 +61,29 @@ class Home extends StatelessWidget {
           order: order,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
         );
+        Widget shelf(double height, int count, double gap, IndexedWidgetBuilder item) => phone
+            ? SizedBox(
+                height: height,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  clipBehavior: Clip.none, // a card's shadow falls below the shelf: cut off, it drew as a band
+                  padding: EdgeInsets.symmetric(horizontal: side),
+                  itemCount: count,
+                  separatorBuilder: (_, _) => SizedBox(width: gap),
+                  itemBuilder: item,
+                ),
+              )
+            : ArrowShelf(height: height, gap: gap, padding: EdgeInsets.symmetric(horizontal: side), itemCount: count, itemBuilder: item);
+        // a shelf of songs: a tap plays the song alone, and Autoplay goes on from it; [through] plays on through the shelf
+        Widget songs(String title, int order, List<Track> tracks, {bool through = false}) => section(title, order, [
+              ShelfHeading(title, padding: EdgeInsets.fromLTRB(side, 0, side - 8, 8)),
+              // the cover and the gaps around it, then the text
+              shelf(tile + 24 + tileText, tracks.length, phone ? 12 : 20, (_, i) => _CoverTile(
+                    track: tracks[i],
+                    onPlay: () => through ? s.player.play(tracks, startAt: i) : s.player.play([tracks[i]]),
+                  )),
+              const SizedBox(height: 32),
+            ]);
         return ListView(
           padding: EdgeInsets.only(
             top: phone ? phoneTop : 8,
@@ -75,11 +99,12 @@ class Home extends StatelessWidget {
                     style: TextStyle(fontFamily: displayFont, fontFamilyFallback: appFontFallbacks, fontSize: 22, fontWeight: FontWeight.w600, letterSpacing: -0.3, color: theme.colorScheme.onSurface.withValues(alpha: 0.85)),
                   ),
                 ),
+                const SizedBox(height: 14),
+                StartRow(shelf: shelf),
                 const SizedBox(height: 18),
                 inset(const NowHero()),
               ])
             else
-            // a phone (20 Oct, as the computer): the greeting, then the song to pick up again when nothing plays
             section('greeting', 0, [
               inset(
                 Text(
@@ -88,7 +113,7 @@ class Home extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 14),
-              inset(const NowHero(resumeOnly: true)),
+              StartRow(shelf: shelf),
             ]),
             SizedBox(height: phone ? 20 : 28),
             if (!lib.reachable)
@@ -99,7 +124,7 @@ class Home extends StatelessWidget {
                   FluentIcons.plug_disconnected_24_regular,
                 ),
               )
-            else if (recent.isEmpty && liked.isEmpty && lib.playlists.isEmpty)
+            else if (nothing)
               inset(
                 const _Note(
                   'Your music lives here',
@@ -107,68 +132,13 @@ class Home extends StatelessWidget {
                   FluentIcons.music_note_2_24_regular,
                 ),
               ),
-            if (recent.isNotEmpty && !phone) section('recent', 1, [
-              ShelfHeading('Jump back in', seeAll: openRecent, padding: EdgeInsets.fromLTRB(side, 0, side - 8, 8)),
-              ArrowShelf(
-                height: tile + 24 + tileText,
-                padding: EdgeInsets.symmetric(horizontal: side),
-                itemCount: recent.length,
-                itemBuilder: (_, i) => _CoverTile(
-                  track: recent[i],
-                  onPlay: () => s.player.play(lib.recentQueue, startAt: i),
-                ),
-              ),
-              const SizedBox(height: 32),
-            ]),
-            if (recent.isNotEmpty && phone) section('recent', 1, [
-              ShelfHeading('Jump back in', seeAll: openRecent, padding: EdgeInsets.fromLTRB(side, 0, side - 8, 8)),
-              SizedBox(
-                // the cover and the gaps around it, then the text
-                height: tile + 24 + tileText,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  clipBehavior: Clip.none, // a card's shadow falls below the shelf: cut off, it drew as a band
-                  padding: EdgeInsets.symmetric(horizontal: side),
-                  itemCount: recent.length,
-                  separatorBuilder: (_, _) => SizedBox(width: phone ? 12 : 20),
-                  itemBuilder: (_, i) => _CoverTile(
-                    track: recent[i],
-                    onPlay: () => s.player.play(lib.recentQueue, startAt: i),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 32),
-            ]),
-            if (openCollection != null) section('library', 2, [
+            if (back.isNotEmpty) songs('Jump back in', 1, back),
+            if (lib.newSongs.isNotEmpty) songs('New to you', 2, lib.newSongs, through: true),
+            if (missed.isNotEmpty) songs("It's been a while", 3, missed),
+            if (openCollection != null) section('library', 4, [
               ShelfHeading('Your Library', seeAll: openLibrary, padding: EdgeInsets.fromLTRB(side, 0, side - 8, 10)),
               inset(LibraryShelf(openCollection: openCollection!, openPlaylist: openPlaylist)),
               const SizedBox(height: 32),
-            ]),
-            if (liked.isNotEmpty) section('liked', 5, [
-                ShelfHeading('Liked Songs',
-                    seeAll: openCollection == null ? null : () => openCollection!(Collection.liked), padding: EdgeInsets.fromLTRB(side, 0, side - 8, 8)),
-              // on a computer it is cut off at the margins, as the rest of the page is
-              Container(
-                height: 3 * (62 + textGrowth(context, 14 + 12)), // three songs, their two lines at any text size (#20)
-                padding: EdgeInsets.symmetric(horizontal: phone ? 0 : side),
-                child: GridView.builder(
-                  scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.symmetric(horizontal: phone ? side : 0),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    // a phone shows most of a column and a clear part of the next (a 300-point column left a clipped
-                    // cover)
-                    mainAxisExtent: phone ? (MediaQuery.sizeOf(context).width - 2 * side) * 0.86 : 300,
-                    crossAxisSpacing: 4,
-                    mainAxisSpacing: 16,
-                  ),
-                  itemCount: liked.take(24).length,
-                  itemBuilder: (_, i) => _CompactTile(
-                    track: liked[i],
-                    onPlay: () => s.player.play(liked, startAt: i),
-                  ),
-                ),
-              ),
             ]),
           ],
         );
@@ -395,42 +365,6 @@ class PlaylistCover extends StatelessWidget {
       ),
     );
   }
-}
-
-class _CompactTile extends StatelessWidget {
-  final Track track;
-  final VoidCallback onPlay;
-  const _CompactTile({required this.track, required this.onPlay});
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-    onTap: onPlay,
-    child: Row(
-      children: [
-        _Hovering(track: track, size: 48, radius: 6, onPlay: onPlay),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                track.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w500),
-              ),
-              Text(
-                track.artistLine,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
-          ),
-        ),
-      ],
-    ),
-  );
 }
 
 /// A song's cover on Home: lifts under the pointer with a play button, and marks the song that is playing.

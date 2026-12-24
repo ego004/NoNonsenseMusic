@@ -46,7 +46,7 @@ class LyricsPanel extends StatelessWidget {
         final already = translations.inReadersLanguage(t.id);
         final translating = s.settings.translateLyrics && !already;
         // the choice is kept: the next song in another language opens translated too
-        if (translating) scheduleMicrotask(() => translations.translate(t.id, found.lines));
+        if (translating) scheduleMicrotask(() => translations.translate(t, found.lines));
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(6, 4, 6, 8),
@@ -60,6 +60,7 @@ class LyricsPanel extends StatelessWidget {
                       maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
                 ),
               ),
+              const SizedBox(width: 8),
               // Translate for any lyrics; with it on, the language menu always shows, saying "Already in …" when there
               // is nothing to translate into it, so another language is one pick away (English into Hindi, 20 Oct)
               _TranslateToggle(
@@ -89,8 +90,8 @@ class LyricsPanel extends StatelessWidget {
   }
 }
 
-/// The lyrics with each line's translation under it. Asked for when the pane opens for a song: "Translating…"
-/// meanwhile, "Couldn't translate these lyrics" with a way to try again when it fails.
+/// The lyrics with each line's translation under it. Asked for when the pane opens for a song: the lyrics alone meanwhile,
+/// and under "Couldn't translate these lyrics", with a way to try again, when it fails.
 class TranslatedLyrics extends StatelessWidget {
   final Lyrics lyrics;
   final Track track;
@@ -107,18 +108,22 @@ class TranslatedLyrics extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final muted = TextStyle(color: theme.colorScheme.onSurface.withValues(alpha: NowPlayingInk.secondary));
-    Widget centered(List<Widget> children) => Center(child: Column(mainAxisSize: MainAxisSize.min, children: children));
     final done = translations.linesOf(songId);
     if (done == null) {
-      if (translations.failed(songId)) {
-        return centered([
-          Icon(FluentIcons.translate_24_regular, size: 34, color: muted.color),
-          const SizedBox(height: 10),
-          Text("Couldn't translate these lyrics", style: muted),
-          TextButton(onPressed: () => translations.retry(songId), child: const Text('Try Again')),
-        ]);
-      }
-      return centered([Text('Translating…', style: muted)]);
+      final alone = lyrics.synced
+          ? _Timed(key: ValueKey(songId), track: track, lyrics: lyrics, notes: notes, notesUrl: notesUrl)
+          : _Plain(lyrics, notes: notes, notesUrl: notesUrl);
+      if (!translations.failed(songId)) return alone;
+      return Column(children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Row(children: [
+            Expanded(child: Text("Couldn't translate these lyrics", style: muted)),
+            TextButton(onPressed: () => translations.retry(songId), child: const Text('Try Again')),
+          ]),
+        ),
+        Expanded(child: alone),
+      ]);
     }
     // timed lyrics stay timed once translated: the line being sung lit and followed, a tap plays from it, each line's
     // translation under it (20 Oct)
@@ -135,9 +140,12 @@ class TranslatedLyrics extends StatelessWidget {
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 7),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            SelectableText(lines[i].text, style: theme.textTheme.bodyMedium?.copyWith(color: muted.color)),
-            const SizedBox(height: 3),
-            SelectableText(done[i], style: theme.textTheme.titleMedium?.merge(lyricsStyle)),
+            // a line with no translation (English in a Hindi song) stands alone, read as the translations are
+            if (done[i].isNotEmpty) ...[
+              SelectableText(lines[i].text, style: theme.textTheme.bodyMedium?.copyWith(color: muted.color)),
+              const SizedBox(height: 3),
+            ],
+            SelectableText(done[i].isEmpty ? lines[i].text : done[i], style: theme.textTheme.titleMedium?.merge(lyricsStyle)),
           ]),
         );
       },

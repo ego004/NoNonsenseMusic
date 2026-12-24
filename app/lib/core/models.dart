@@ -194,6 +194,9 @@ class Track {
   /// The same song with [listing] as the copy to play, bypassing the version preference.
   Track playing(Listing listing) => Track(listing, listings, image: image, choosingVersion: false);
 
+  /// The same song with [more] copies after those it has.
+  Track withCopies(List<Listing> more) => Track._(best, [...listings, ...more], image);
+
   /// Whether [other] is the same song, whichever copy plays: the sets of listing keys match.
   bool isSameSong(Track other) {
     if (id == other.id) return true;
@@ -217,6 +220,14 @@ class LibrarySong {
         'id': songId, 'best': track.best.toJson(), 'listings': [for (final l in track.listings) l.toJson()],
         'image': track.image,
       };
+}
+
+/// A mood Home offers: its name, and the words its songs are asked for with (GET /mood).
+class Mood {
+  final String name, words;
+  const Mood(this.name, this.words);
+  factory Mood.fromJson(Map<String, dynamic> j) => Mood(j['name'] as String, j['words'] as String);
+  Map<String, dynamic> toJson() => {'name': name, 'words': words};
 }
 
 /// Formats [seconds] as "3:20", or "1:03:20" once an hour or more has elapsed.

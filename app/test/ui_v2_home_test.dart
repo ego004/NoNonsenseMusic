@@ -28,7 +28,7 @@ Future<Player> window(WidgetTester tester, Size size, {bool playing = true, bool
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues({'checkUpdates': false});
   final settings = Settings();
   await settings.load();
   if (!glow) await settings.setLook(settings.look.copyWith(background: ColourMode.system));

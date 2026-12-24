@@ -394,6 +394,13 @@ class Api {
     });
     return GeniusNotes.fromJson(j as Map<String, dynamic>);
   }
+
+  /// POST /translate: each line of [t]'s lyrics in the language [target] ('' where there is nothing to show), and whether
+  /// they are in it already. Throws when the server or Google cannot be asked (502).
+  static Future<(List<String>, bool)> translate(Track t, List<String> lines, String target) async {
+    final j = await _send('POST', 'translate', {'title': t.title, 'artists': t.artists, 'lines': lines, 'target': target});
+    return ((j['lines'] as List).cast<String>(), j['same'] as bool);
+  }
 }
 
 // MARK: playlists (MUS-2) and lyrics (MUS-12)

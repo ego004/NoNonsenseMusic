@@ -8,7 +8,6 @@ import 'package:nononsense/core/auth.dart';
 import 'package:nononsense/core/library.dart';
 import 'package:nononsense/core/lyrics.dart';
 import 'package:nononsense/core/player.dart';
-import 'package:nononsense/core/recent_searches.dart';
 import 'package:nononsense/core/settings.dart';
 import 'package:nononsense/ui/browse_nav.dart';
 import 'package:nononsense/ui/now_playing.dart';
@@ -194,27 +193,5 @@ void main() {
     expect(find.textContaining('Good '), findsWidgets, reason: 'the first Back from Library is Home, not a step nobody sees');
     await close(tester);
     BrowseNav.shared.clear();
-  });
-
-  testWidgets('Search shows the recent searches under the empty field; × forgets one and Clear forgets all', (tester) async {
-    await phone(tester);
-    await tester.runAsync(() async {
-      await RecentSearches.shared.clear();
-      await RecentSearches.shared.add('shape of you');
-      await RecentSearches.shared.add('tum hi ho');
-    });
-    await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Search')));
-    await settle(tester);
-    expect(find.text('Recent'), findsOneWidget);
-    expect(find.text('tum hi ho'), findsOneWidget, reason: 'newest first');
-    expect(find.text('shape of you'), findsOneWidget);
-    await tester.tap(find.byTooltip('Remove tum hi ho'));
-    await tester.pump();
-    expect(find.text('tum hi ho'), findsNothing);
-    expect(find.text('shape of you'), findsOneWidget);
-    await tester.tap(find.text('Clear'));
-    await tester.pump();
-    expect(find.text('Recent'), findsNothing, reason: 'nothing left to show');
-    await close(tester);
   });
 }

@@ -10,6 +10,7 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../core/catalog.dart';
 import '../core/download_store.dart';
+import '../core/start.dart';
 import '../core/jam.dart';
 import '../core/matching.dart';
 import '../core/models.dart';
@@ -225,6 +226,8 @@ class _CommandBarState extends State<CommandBar> {
         final name = await askName(context, title: 'New Playlist');
         if (name != null) await s.library.createPlaylist(name);
       }, suggested: t == null),
+      for (final mood in s.library.moods)
+        Command('Play ${mood.name}', FluentIcons.play_24_regular, () => Start.mood(p, mood.words, name: mood.name), detail: 'Mood'),
       Command('Home', FluentIcons.home_24_regular, places.home),
       Command('Library', FluentIcons.library_24_regular, places.library, suggested: t == null),
       Command('Liked Songs', FluentIcons.heart_24_regular, () => places.collection(Collection.liked), suggested: t == null),
@@ -249,7 +252,7 @@ class _CommandBarState extends State<CommandBar> {
   }
 
   Future<void> _run(_Entry e, {bool toUpNext = false}) async {
-    final p = Scope.of(context).player;
+    final Scope(player: p, :library) = Scope.of(context);
     _close();
     if (e.command != null) {
       await e.command!.run();
@@ -257,6 +260,7 @@ class _CommandBarState extends State<CommandBar> {
       // a song found here plays alone, as on the Search screen: Autoplay continues with songs like it, not with the
       // other results (mostly other people's songs of the same name, 28 Oct)
       toUpNext ? p.addToQueue(e.song!) : p.play([e.song!]);
+      unawaited(library.searchedFor(e.song!));
     } else {
       widget.places.search(e.all!);
     }

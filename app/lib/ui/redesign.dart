@@ -395,27 +395,21 @@ class _JamPill extends StatelessWidget {
 }
 
 /// Home's top on a computer (15 Oct): the song playing, large, with what comes next from Up Next beside it (under it in
-/// a narrower window); with nothing playing, the last song played, to pick up again. Only the time line moves, once a
+/// a narrower window). Only the time line moves, once a
 /// second while the song plays and the window is in front: the rest is drawn again when the song, its state or Up Next
 /// changes.
 class NowHero extends StatelessWidget {
-  /// A phone shows only the song to pick up again: while one plays, the player bar under the page is already it.
-  final bool resumeOnly;
-  const NowHero({super.key, this.resumeOnly = false});
+  const NowHero({super.key});
 
   @override
   Widget build(BuildContext context) {
     final s = Scope.of(context);
     final p = s.player;
     return ListenableBuilder(
-      listenable: Listenable.merge([p, s.library]),
+      listenable: p,
       builder: (context, _) {
         final current = p.current;
-        if (current == null) {
-          final last = s.library.recent.firstOrNull?.track;
-          return last == null ? const SizedBox.shrink() : _ResumeCard(track: last);
-        }
-        if (resumeOnly) return const SizedBox.shrink();
+        if (current == null) return const SizedBox.shrink();
         final next = p.nextSongs; // the room's in a jam
         final now = _NowCard(track: current);
         if (next.isEmpty) return now;
@@ -639,42 +633,6 @@ class _SongLineState extends State<_SongLine> {
           ]),
         ),
       ),
-    );
-  }
-}
-
-/// With nothing playing: the last song played, and a button to play on from it.
-class _ResumeCard extends StatelessWidget {
-  final Track track;
-  const _ResumeCard({required this.track});
-
-  @override
-  Widget build(BuildContext context) {
-    final s = Scope.of(context);
-    final theme = Theme.of(context);
-    final ink = theme.colorScheme.onSurface;
-    void play() => s.player.play(s.library.recentQueue, startAt: 0);
-    return GlassPanel(
-      padding: const EdgeInsets.all(18),
-      child: Row(children: [
-        GestureDetector(
-          onTap: play,
-          child: MouseRegion(cursor: SystemMouseCursors.click, child: Cover(track.image, size: 84, radius: 10)),
-        ),
-        const SizedBox(width: 20),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('PICK UP AGAIN', // one line on a phone too (it took two, 20 Oct)
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 2, color: ink.withValues(alpha: 0.55))),
-            const SizedBox(height: 6),
-            Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontFamily: displayFont, fontFamilyFallback: appFontFallbacks, fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.6, color: ink)),
-            Text(track.artistLine, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14.5, color: ink.withValues(alpha: 0.65))),
-          ]),
-        ),
-        const SizedBox(width: 16),
-        _RoundPlay(playing: false, onTap: play, size: 52),
-      ]),
     );
   }
 }

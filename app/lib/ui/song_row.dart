@@ -33,10 +33,18 @@ class SongRow extends StatefulWidget {
     this.source,
     this.removeFrom,
     this.number,
+    this.onChosen,
+    this.trailing,
   });
 
   /// An album's track number, shown in place of the cover (every cover on an album is the same).
   final int? number;
+
+  /// Called when the song is played, queued, liked, added to a playlist or downloaded from this row: a search keeps it then.
+  final VoidCallback? onChosen;
+
+  /// Shown at the row's end in place of the length (the × of a search kept).
+  final Widget? trailing;
 
   @override
   State<SongRow> createState() => _SongRowState();
@@ -52,12 +60,11 @@ class _SongRowState extends State<SongRow> {
     final theme = Theme.of(context);
     final phone = isPhone(context);
     final muted = theme.colorScheme.onSurface.withValues(alpha: 0.6);
-    void play() => s.player.play(
-      widget.queue,
-      startAt: widget.index,
-      keys: widget.keys,
-      source: widget.source,
-    );
+    void play() {
+      s.player.play(widget.queue, startAt: widget.index, keys: widget.keys, source: widget.source);
+      widget.onChosen?.call();
+    }
+
     final row = MouseRegion(
       onEnter: (_) => setState(() => hovering = true),
       onExit: (_) => setState(() => hovering = false),
@@ -167,11 +174,11 @@ class _SongRowState extends State<SongRow> {
                 listenable: s.library,
                 builder: (context, _) => Opacity(
                   opacity: s.library.isLiked(track) || hovering || phone ? 1 : 0,
-                  child: LikeButton(track: track, size: 18),
+                  child: LikeButton(track: track, size: 18, onChosen: widget.onChosen),
                 ),
               ),
               const SizedBox(width: 8),
-              SizedBox(
+              widget.trailing ?? SizedBox(
                 width: textWidth(context, 44, 12.5),
                 child: Text(
                   formatTime(track.duration.toDouble()),
@@ -204,6 +211,7 @@ class _SongRowState extends State<SongRow> {
         } else {
           s.player.addToQueue(track);
         }
+        widget.onChosen?.call();
         return false;
       },
       child: row,
@@ -216,6 +224,7 @@ class _SongRowState extends State<SongRow> {
     track,
     play: play,
     queueable: true,
+    onChosen: widget.onChosen,
     remove: widget.removeFrom == null
         ? null
         : (label: 'Remove from “${widget.removeFrom!.name}”', run: widget.removeFrom!.remove),
@@ -223,13 +232,15 @@ class _SongRowState extends State<SongRow> {
 }
 
 /// A song's menu, the same wherever a song is offered: a row (right-click, long-press), an Up Next row, the playing
-/// song's "…". [play] comes first, with Play Next and Add to Queue when [queueable]; [remove] comes last.
+/// song's "…". [play] comes first, with Play Next and Add to Queue when [queueable]; [remove] comes last. [onChosen]: the
+/// song was kept or queued from here (SongRow.onChosen); [play] says so itself.
 Future<void> showSongMenu(
   BuildContext context,
   Offset at,
   Track track, {
   VoidCallback? play,
   bool queueable = false,
+  VoidCallback? onChosen,
   ({String label, VoidCallback run})? remove,
 }) async {
   final s = Scope.of(context);
@@ -262,6 +273,7 @@ Future<void> showSongMenu(
     ],
   ]);
   if (!context.mounted) return;
+  if (const {'next', 'queue', 'like', 'playlist', 'download'}.contains(chosen)) onChosen?.call();
   switch (chosen) {
     case 'play':
       play?.call();
@@ -291,8 +303,9 @@ Future<void> showSongMenu(
 
 /// The heart: liked or not, a click switches it.
 class LikeButton extends StatelessWidget {
-  const LikeButton({super.key, required this.track, this.size = 20});
+  const LikeButton({super.key, required this.track, this.size = 20, this.onChosen});
   final Track track;
+  final VoidCallback? onChosen;
   final double size;
 
   @override
@@ -312,7 +325,10 @@ class LikeButton extends StatelessWidget {
               ? theme.colorScheme.primary
               : theme.colorScheme.onSurface.withValues(alpha: 0.6),
           tooltip: liked ? 'Remove from Liked' : 'Like',
-          onPressed: () => library.toggleLike(track),
+          onPressed: () {
+            library.toggleLike(track);
+            onChosen?.call();
+          },
         );
       },
     );

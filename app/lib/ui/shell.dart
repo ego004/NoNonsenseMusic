@@ -325,7 +325,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                 ),
               // UI v2 (15 Oct): the window lit by the playing cover, under everything (redesign.dart)
               if (!phone) const Positioned.fill(child: CoverGlow()),
-              Row(
+              // the page under Now Playing cannot hold the focus: Search's field did, so a Genius note closing over the
+              // player gave it the keyboard back
+              ListenableBuilder(
+                listenable: s.player,
+                builder: (context, page) => ExcludeFocus(excluding: s.player.showNowPlaying, child: page!),
+                child: Row(
                 children: [
                   if (!phone)
                     // UI v2 (15 Oct): the sidebar floats as a glass panel over the window's background (redesign.dart)
@@ -401,7 +406,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                               Section.home => Home(
                                 openPlaylist: (id) =>
                                     _open(Section.playlist, playlist: id),
-                                openRecent: () => _open(Section.recent),
                                 openLibrary: () => _open(Section.library),
                                 openCollection: openCollection,
                               ),
@@ -438,6 +442,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     ),
                   ),
                 ],
+              ),
               ),
               // a desktop window: the bar floats over the content, its messages above it
               if (!phone) ...[

@@ -211,13 +211,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             if (on) s.player.upNextChanged();
           },
           title: const Text('Autoplay'),
-          subtitle: const Text('When Up Next runs low, similar songs to the last one are added.'),
-        ),
-        SwitchListTile(
-          value: s.settings.autoplaySkipsRecent,
-          onChanged: s.settings.autoplay ? s.settings.setAutoplaySkipsRecent : null,
-          title: const Text('Skip songs I played or skipped lately'),
-          subtitle: const Text('Autoplay leaves out your last 50 songs.'),
+          subtitle: const Text('When Up Next runs low, more by the artist you put on and artists like them, mostly new to you.'),
         ),
         SwitchListTile(
           value: s.settings.checkUpdates,

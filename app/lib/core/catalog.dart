@@ -82,8 +82,11 @@ class SearchResult {
   /// How many of [songs], from the first, are the user's own: liked, in their playlists or downloaded (#26). The server
   /// lists them first and marks them in_library; a search without the server finds only these.
   final int yours;
+
+  /// The words name no artist or song, so they may describe a mood: a mix is offered for them.
+  final bool mix;
   const SearchResult(
-      {this.songs = const [], this.artists = const [], this.albums = const [], this.sources = const [], this.yours = 0});
+      {this.songs = const [], this.artists = const [], this.albums = const [], this.sources = const [], this.yours = 0, this.mix = false});
 
   bool get isEmpty => songs.isEmpty && artists.isEmpty && albums.isEmpty;
 
@@ -107,7 +110,7 @@ class SearchResult {
     for (var i = 0; i < songs.length; i++) {
       if (add(songs[i]) && i < yours) own++;
     }
-    return SearchResult(songs: shown, artists: artists, albums: albums, sources: sources, yours: own);
+    return SearchResult(songs: shown, artists: artists, albums: albums, sources: sources, yours: own, mix: mix);
   }
 
   /// Sources whose results are missing because they did not answer, by name, for the line above the results.
@@ -127,6 +130,7 @@ class SearchResult {
           for (final s in (j['sources'] as List? ?? const []))
             (source: (s as Map)['source'] as String, healthy: s['healthy'] as bool? ?? true),
         ],
+        mix: j['mix'] as bool? ?? true,
       );
 }
 
@@ -227,17 +231,46 @@ class Catalog {
   static Future<PlaylistSummary> pinAlbum(AlbumRef ref) async => PlaylistSummary.fromJson(
       await Api.sendJson('POST', 'albums/pin', {'source': ref.source, 'source_id': ref.id}) as Map<String, dynamic>);
 
-  /// POST /radio: songs like [seed], leaving out [exclude] (the server takes 100 at most: the newest, at its end, as
-  /// on the Mac) and, with [skipRecent], what the user played lately.
-  static Future<List<Track>> radio(Listing seed, List<Listing> exclude, {int limit = 20, required bool skipRecent}) async {
+  /// POST /radio: songs to go on with after [seed], leaving out [exclude] (the server takes 100 at most: the newest, at
+  /// its end, as on the Mac).
+  static Future<List<Track>> radio(Listing seed, List<Listing> exclude, {int limit = 20}) async {
     final newest = exclude.length > 100 ? exclude.sublist(exclude.length - 100) : exclude;
     final j = await Api.sendJson('POST', 'radio', {
       'seed': {'source': seed.source, 'source_id': seed.id},
       'exclude': [for (final l in newest) {'source': l.source, 'source_id': l.id}],
       'limit': limit,
-      'skip_recent': skipRecent,
     }) as Map<String, dynamic>;
-    return [for (final s in j['songs'] as List) Track.fromSong(s as Map<String, dynamic>)];
+    return _tracks(j['songs']);
+  }
+
+  static List<Track> _tracks(dynamic songs) => [for (final s in songs as List) Track.fromSong(s as Map<String, dynamic>)];
+  static List<LibrarySong> _library(dynamic songs) => [for (final s in songs as List) LibrarySong.fromJson(s as Map<String, dynamic>)];
+
+  /// GET /home: what you liked or searched for lately, what you like and have not played for a month, and the moods.
+  static Future<({List<LibrarySong> back, List<LibrarySong> missed, List<Mood> moods})> home() async {
+    final j = await Api.getJson('home') as Map<String, dynamic>;
+    return (back: _library(j['back']), missed: _library(j['missed']), moods: [for (final m in j['moods'] as List) Mood.fromJson(m as Map<String, dynamic>)]);
+  }
+
+  /// GET /discover: songs by artists new to you, the same all day.
+  static Future<List<Track>> discover() async => _tracks(await Api.getJson('discover'));
+
+  /// GET /start: one song you love, to press play on. A 404 means there is none yet.
+  static Future<Track> start() async => Track.fromSong(await Api.getJson('start') as Map<String, dynamic>);
+
+  /// GET /mood: songs for a mood, or for any words about one, from the playlists people named with them.
+  static Future<List<Track>> mood(String words) async => _tracks(await Api.getJson('mood', {'words': words}));
+
+  /// The songs you found by searching (GET, POST and DELETE /searched).
+  static Future<List<LibrarySong>> searched() async => _library(await Api.getJson('searched'));
+  static Future<String> addSearched(List<Listing> song) async =>
+      (await Api.sendJson('POST', 'searched', {'listings': [for (final l in song) l.toJson()]}) as Map)['song_id'] as String;
+  static Future<void> forgetSearched([String? songId]) => Api.sendJson('DELETE', songId == null ? 'searched' : 'searched/$songId', const {});
+
+  /// POST /copies: other copies of the same recording than [known], none of which plays.
+  static Future<List<Listing>> copies(List<Listing> known) async {
+    final j = await Api.sendJson('POST', 'copies', {'listings': [for (final l in known) l.toJson()]}) as Map<String, dynamic>;
+    return [for (final l in j['listings'] as List? ?? const []) Listing.fromJson(l as Map<String, dynamic>)];
   }
 
   /// The best match for [name] among [found]: the same name first (case and accents ignored), else the first, which

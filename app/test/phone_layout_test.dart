@@ -29,6 +29,9 @@ Library library() {
   return Library()
     ..recent = [for (var i = 0; i < 8; i++) LibrarySong('r$i', song(i))]
     ..liked = [for (var i = 0; i < 30; i++) LibrarySong('l$i', song(i))]
+    ..missed = [for (var i = 0; i < 9; i++) LibrarySong('m$i', song(i))]
+    ..newSongs = [for (var i = 0; i < 9; i++) song(i)]
+    ..moods = const [Mood('Late night', 'late night'), Mood('Chill', 'chill'), Mood('Desi hip-hop', 'desi hip hop'), Mood('Old gold', 'old')]
     ..playlists = [own, PlaylistSummary('p2', 'Mix', 3, 600), PlaylistSummary('p3', 'Theirs', 4, 800, role: 'viewer')]
     ..details['p1'] = PlaylistDetail(own, [for (var i = 0; i < 6; i++) ('item$i', song(i))]);
 }
@@ -58,9 +61,11 @@ void main() {
         }
 
         testWidgets('Home builds at $at, and its shelf scrolls to the edge', (tester) async {
-          await show(tester, Home(openPlaylist: (_) {}));
+          await show(tester, Home(openPlaylist: (_) {}, openCollection: (_) {}));
           expect(tester.getTopLeft(find.textContaining('Good ')).dx, 20, reason: 'the greeting stands on the gutter');
           expect(tester.getTopLeft(find.text('Jump back in')).dx, 20);
+          final mood = tester.getRect(find.ancestor(of: find.text('Play'), matching: find.byType(Container)).first);
+          expect(mood.height, greaterThanOrEqualTo(44), reason: 'a thumb-sized target');
           final shelf = find.ancestor(of: find.textContaining('number 0').first, matching: find.byType(ListView)).first;
           expect(tester.getSize(shelf).width, size.width, reason: 'the shelf is as wide as the window: its cards are not cut off at the gutter');
           await tester.scrollUntilVisible(find.text('Liked Songs'), 300, scrollable: find.byType(Scrollable).first);

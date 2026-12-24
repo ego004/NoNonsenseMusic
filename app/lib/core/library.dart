@@ -12,6 +12,19 @@ import 'saved.dart';
 class Library extends ChangeNotifier {
   List<LibrarySong> liked = [];
   List<LibrarySong> recent = [];
+
+  /// Home's own shelves and the search history (server: services/home.py): the songs you liked or searched for lately, the
+  /// ones you like and have not played for a month, the ones a search led you to, songs by artists new to you, and the
+  /// moods Home offers.
+  List<LibrarySong> back = [], missed = [], searched = [];
+  List<Track> newSongs = [];
+  List<Mood> moods = [];
+
+  /// The last load of those, which [refresh] does not wait for, and when it was: they change little, and [refresh] runs
+  /// each time Home or Liked Songs opens.
+  Future<void> homeLoaded = Future.value();
+  DateTime? _homeAt;
+  static const _homeEvery = Duration(minutes: 10);
   bool reachable = true;
   int _account = 0; // sign-out moves it on: an answer asked for before is dropped
   final Map<String, String> _songIds = {}; // maps a listing key to the song id stored on the server
@@ -107,6 +120,11 @@ class Library extends ChangeNotifier {
     unawaited(Saved.delete('library')); // the next account does not see this one's
     liked = [];
     recent = [];
+    back = [];
+    missed = [];
+    searched = [];
+    newSongs = [];
+    _homeAt = null;
     playlists = [];
     details.clear();
     _songIds.clear();
@@ -131,11 +149,93 @@ class Library extends ChangeNotifier {
       reachable = true;
       _index();
       unawaited(_save());
+      if (_homeAt == null || DateTime.now().difference(_homeAt!) > _homeEvery) homeLoaded = _loadHome(account);
     } catch (_) {
       if (account != _account) return;
       reachable = false;
     }
     notifyListeners();
+  }
+
+  /// Each by itself: one the server cannot give (or does not know, being older) leaves what is on screen.
+  Future<void> _loadHome(int account) async {
+    Future<void> ask<T>(Future<T> answer, void Function(T) take) async {
+      try {
+        final found = await answer;
+        if (account != _account) return;
+        take(found);
+        notifyListeners();
+      } catch (_) {}
+    }
+
+    await Future.wait([
+      ask(Catalog.home(), (h) {
+        _homeAt = DateTime.now();
+        back = h.back;
+        missed = h.missed;
+        moods = h.moods;
+      }),
+      ask(_searchesTold(), (songs) {
+        // one the server still does not have stays, on top
+        searched = [for (final s in searched) if (s.songId.isEmpty && !songs.any((o) => _sameSong(s.track, o.track))) s, ...songs];
+      }),
+      ask(Catalog.discover(), (songs) => newSongs = songs),
+    ]);
+    if (account == _account) await _save();
+  }
+
+  /// The server's search history, once it was told of the songs searched for while it was out of reach, the first one
+  /// first: they were dropped at the next refresh.
+  Future<List<LibrarySong>> _searchesTold() async {
+    try {
+      for (final s in searched.reversed.toList()) {
+        if (s.songId.isEmpty && !_telling.containsKey(s.track.id)) await Catalog.addSearched(s.track.listings);
+      }
+    } catch (_) {} // still out of reach, or an older server
+    return Catalog.searched();
+  }
+
+  /// [songs] with [t] at the top, once.
+  static List<LibrarySong> _first(Track t, List<LibrarySong> songs) => [
+        LibrarySong(songs.where((s) => _sameSong(t, s.track)).firstOrNull?.songId ?? '', t),
+        for (final s in songs) if (!_sameSong(t, s.track)) s,
+      ];
+
+  /// [t] was played, liked or queued from a search: first in the history and on Home at once. Nothing is said when the
+  /// server does not get it: the song itself plays.
+  Future<void> searchedFor(Track t) async {
+    searched = _first(t, searched);
+    back = _first(t, back);
+    notifyListeners();
+    final adding = _telling[t.id] = Catalog.addSearched(t.listings).then<String?>((id) => id, onError: (_) => null);
+    final id = await adding;
+    if (_telling[t.id] == adding) _telling.remove(t.id);
+    if (id == null) return;
+    searched = [for (final s in searched) _sameSong(t, s.track) ? LibrarySong(id, s.track) : s];
+    unawaited(_save());
+  }
+
+  /// The searches the server has not answered yet, by song: each gives the song's id there, null when it did not get it.
+  final Map<String, Future<String?>> _telling = {};
+
+  /// Takes one song out of the search history, or all of them.
+  Future<void> forgetSearched([LibrarySong? song]) async {
+    final before = searched;
+    searched = [for (final s in searched) if (song != null && s != song) s];
+    notifyListeners();
+    // one just added has no id until the server answers, and is there only from then
+    final asked = song == null ? null : _telling[song.track.id];
+    if (song == null) await Future.wait(_telling.values);
+    final id = asked != null ? await asked : song?.songId;
+    if (song != null && (id == null || id.isEmpty)) return; // it never got there
+    try {
+      await Catalog.forgetSearched(id);
+      unawaited(_save());
+    } catch (e) {
+      searched = before;
+      notifyListeners();
+      _failed('clear that from your searches', e);
+    }
   }
 
   void _index() {
@@ -181,6 +281,12 @@ class Library extends ChangeNotifier {
       liked = savedLiked;
       recent = savedRecent;
       if (playlists.isEmpty) playlists = savedPlaylists;
+      List<LibrarySong> songs(String name) => [for (final s in j[name] as List? ?? const []) LibrarySong.fromJson(s as Map<String, dynamic>)];
+      back = songs('back');
+      missed = songs('missed');
+      searched = songs('searched');
+      newSongs = [for (final s in songs('new')) s.track];
+      moods = [for (final m in j['moods'] as List? ?? const []) Mood.fromJson(m as Map<String, dynamic>)];
     } catch (_) {
       return; // written by another version: the server's answer is on its way
     }
@@ -193,6 +299,11 @@ class Library extends ChangeNotifier {
         'liked': [for (final s in liked) s.toJson()],
         'recent': [for (final s in recent) s.toJson()],
         'playlists': [for (final p in playlists) p.toJson()],
+        'back': [for (final s in back) s.toJson()],
+        'missed': [for (final s in missed) s.toJson()],
+        'searched': [for (final s in searched) s.toJson()],
+        'new': [for (final t in newSongs) LibrarySong('', t).toJson()],
+        'moods': [for (final m in moods) m.toJson()],
       });
 
   Future<void> toggleLike(Track t) async {
@@ -207,6 +318,7 @@ class Library extends ChangeNotifier {
     }
     _pending[t.id] = (t, !was);
     liked = _withPending(liked);
+    if (!was) back = _first(t, back); // Home has it at once too
     notifyListeners();
     final previous = _turns[t.id];
     final turn = () async {
