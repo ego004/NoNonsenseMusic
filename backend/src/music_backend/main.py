@@ -12,10 +12,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from psycopg import errors
 
 from music_backend.core import db, ratelimit
-from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import, avatar, profile, taste
-from music_backend.services.matching import (rank_songs, merge_youtube, rank_albums, rank_artists, artists_by_name, by_relevance,
-                                             coverage, artists_match, library_first)
-from music_backend.models import (SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, Listing, SearchResponse,
+from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import, avatar, profile, taste, home, moods, translate, world
+from music_backend.services.matching import (rank_songs, merge_youtube, rank_albums, rank_artists, albums_by_name, artists_by_name, by_relevance,
+                                             coverage, artists_match, library_first, to_song, VIDEO_KINDS, core_title, same_recording, same_video, DURATION_TOLERANCE)
+from music_backend.models import (HomeShelves, Mood, TranslateRequest, TranslateResponse, SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, ListingsResponse, Listing, SearchResponse,
                                   SearchSourceInfo, SongRef, SourceName, PlaylistRequest, PlaylistMetadata,
                                   PlaylistsResponse, PlaylistItemRef, PlaylistRows, PlaylistItems, MoveRequest, PrefetchRequest,
                                   PrefetchListing, RadioRequest, RadioResponse,
@@ -49,6 +49,8 @@ async def lifespan(app: FastAPI):
             logger.info("songs: core titles given to %d stored songs", filled)
     app.state.pool = pool
     search_answers.clear()
+    for kept in (world.answers, home.new_songs, moods.kept, translate.kept):
+        kept.clear()
     app.state.limits = ratelimit.Limiter()                        # rate limits (core/ratelimit.py): counts in memory
     app.state.served = served.ServedListings()                    # what search etc. returned: the only copies stored
     app.state.url_cache = cache.ListingURLCache(SOURCES, pool)   # one cache for every request; it borrows connections from the pool
@@ -83,6 +85,7 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(*(source.http.close() for source in SOURCES.values()))   # the sources' kept connections
     await lyrics.http.close()                                                     # and LRCLIB's
     await genius.http.close()                                                     # and Genius's
+    await translate.http.close()                                                  # and Google's
     # the open jams, for the next start: a deploy restarts the server and used to end every jam (#31)
     try:
         async with pool.connection() as conn:
@@ -142,6 +145,13 @@ def per_account(action: str):
 def remember_served(request: Request, songs: list[Song]) -> None:
     """Record the listings of songs this server is about to return: library.trusted_listings stores only these."""
     request.app.state.served.remember(listing for song in songs for listing in song.listings)
+
+
+async def with_stored_copies(request: Request, songs: list[Song]) -> None:
+    """remember_served for a page's songs, each first given the copies stored of it (library.add_stored_copies)."""
+    async with request.app.state.pool.connection() as conn:
+        await library.add_stored_copies(conn, songs)
+    remember_served(request, songs)
 
 
 # the playlist errors, answered the same way everywhere: no try/except per route
@@ -287,7 +297,7 @@ async def search(q: str, request: Request, user: Annotated[User, Depends(per_acc
     The songs of your own library that match come first, marked in_library (#26): each song once, a source's copy of
     one of them joining its row (library_first).
     """
-    songs, albums, artists, sources = await ranked_search(q, youtube, filter)
+    songs, albums, artists, sources, mix = await ranked_search(q, youtube, filter)
     async with request.app.state.pool.connection() as conn:
         mine = await library.matching_songs(conn, user.id, q, songs) if filter in ("all", "songs") else []
         # a song already stored keeps the cover it has in the library (one indexed query)
@@ -296,10 +306,10 @@ async def search(q: str, request: Request, user: Annotated[User, Depends(per_acc
         song.image = next((covers[(l.source, l.id)] for l in song.listings if (l.source, l.id) in covers), song.image)
     songs = library_first(songs, mine, q)
     remember_served(request, songs)
-    return SearchResponse(query = q, sources = sources, songs = songs, albums = albums, artists = artists)
+    return SearchResponse(query = q, sources = sources, songs = songs, albums = albums, artists = artists, mix = mix)
 
 
-async def top_result(q: str) -> Listing | None:
+async def top_result(q: str) -> Listing | ArtistRef | None:
     """YouTube Music's top result for a search (ytmusic.top_result), or None: it never fails a search."""
     try:
         return await search_answers(("ytmusic", "top", q.strip().casefold()), lambda: ytmusic.top_result(q))
@@ -309,8 +319,9 @@ async def top_result(q: str) -> Listing | None:
 
 
 async def ranked_search(q: str, youtube: bool = False, filter: str = "all"
-                        ) -> tuple[list[Song], list, list, list[SearchSourceInfo]]:
-    """A search's songs, albums and artists, ranked, and how each source answered: /search without the library."""
+                        ) -> tuple[list[Song], list, list, list[SearchSourceInfo], bool]:
+    """A search's songs, albums and artists, ranked, how each source answered, and whether the words may describe a mood:
+    /search without the library."""
     active = dict(SOURCES)
     if not youtube:
         active.pop("youtube", None)
@@ -318,8 +329,8 @@ async def ranked_search(q: str, youtube: bool = False, filter: str = "all"
             "albums" : filter in ("all", "albums"),
             "artists" : filter in ("all", "artists")}
     # every source runs at the same time, YouTube Music's top result too (asyncio.sleep(0): None, for a search without
-    # songs); each one's failures stay inside its own call
-    top, *results = await asyncio.gather(top_result(q) if want["songs"] else asyncio.sleep(0),
+    # songs or albums); each one's failures stay inside its own call
+    top, *results = await asyncio.gather(top_result(q) if want["songs"] or want["albums"] else asyncio.sleep(0),
                                          *(search_one(name, source, q, **want) for name, source in active.items()))
     songs_by_source, videos = [], []
     albums_by_source, artists_by_source = [], []
@@ -333,7 +344,9 @@ async def ranked_search(q: str, youtube: bool = False, filter: str = "all"
             songs_by_source.append(song_listings)
             albums_by_source.append(album_refs)
             artists_by_source.append(artist_refs)
-    songs = rank_songs(songs_by_source, plays = True, top = top)
+    artist = top.name if isinstance(top, ArtistRef) else None
+    first = top if isinstance(top, Listing) and want["songs"] else None
+    songs = rank_songs(songs_by_source, plays = True, top = first)
     # nothing from the music sources has most of what was typed: plain YouTube too, where uploads like a fan's remix
     # live ("who cares if you exist eisu remix": only YouTube had it, 13 Oct). A search the music sources answer well
     # never waits for it
@@ -343,7 +356,26 @@ async def ranked_search(q: str, youtube: bool = False, filter: str = "all"
         videos = song_listings
     if videos:
         songs = merge_youtube(songs, videos)
-    return by_relevance(songs, q), rank_albums(albums_by_source), artists_by_name(rank_artists(artists_by_source), q), sources
+    return (by_relevance(songs, q, artist = artist), albums_by_name(rank_albums(albums_by_source), q, artist),
+            artists_by_name(rank_artists(artists_by_source), artist or q), sources,
+            not artist and not (first and coverage(q, to_song([first])) == 1))
+
+@app.post("/copies")
+async def other_copies(body: ListingsRequest, request: Request, user: Annotated[User, Depends(per_account("search"))]) -> ListingsResponse:
+    """Copies of a song besides the ones given, asked when none of those plays: the same recording found by searching every
+    source for it, a song before a video. [] when there is none. An upload on YouTube counts only at the song's own length: a
+    remix is not the song, and playing it is worse than saying the song will not play."""
+    given, asked = {(l.source, l.id) for l in body.listings}, body.listings[0]
+    query = f"{core_title(asked.title) or asked.title} {(asked.artists or [''])[0]}".strip()
+    found = await asyncio.gather(*(search_one(name, source, query, albums=False, artists=False) for name, source in SOURCES.items()))
+    copies = [l for source_listings, *_ in found for l in source_listings if (l.source, l.id) not in given
+              and any(same_recording(mine, l) or l.source == "youtube" and abs(mine.duration - l.duration) <= DURATION_TOLERANCE
+                      and same_video(to_song([mine]), to_song([l])) for mine in body.listings)]
+    order = ("ytmusic", "jiosaavn", "youtube")
+    copies = sorted(copies, key=lambda l: (l.kind in VIDEO_KINDS, abs(l.duration - asked.duration), order.index(l.source)))[:6]
+    remember_served(request, [to_song([l]) for l in copies])
+    return ListingsResponse(listings=copies)
+
 
 # ---------- Spotify import ----------
 # The app reads Spotify's file on the device and sends only titles, artists and lengths; the server searches each one
@@ -411,7 +443,7 @@ async def album_detail(request: Request, user: Annotated[User, Depends(per_accou
         raise HTTPException(status_code=502, detail=f"{source} is unavailable right now")
     if album is None:
         raise HTTPException(status_code=404, detail="Album not found")
-    remember_served(request, album.songs)
+    await with_stored_copies(request, album.songs)
     return album
 
 
@@ -426,7 +458,7 @@ async def artist_detail(request: Request, user: Annotated[User, Depends(per_acco
         raise HTTPException(status_code=502, detail=f"{source} is unavailable right now")
     if artist is None:
         raise HTTPException(status_code=404, detail="Artist not found")
-    remember_served(request, artist.songs)
+    await with_stored_copies(request, artist.songs)
     return artist
 
 
@@ -497,9 +529,6 @@ async def prefetch_urls(body: PrefetchRequest, request: Request, user: Annotated
 
 # ---------- radio (MUS-3) ----------
 
-# songs into a station read at most: YouTube Music's first 197 (4 requests, ~2 s), where it starts to repeat itself
-STATION_DEPTH = 150
-
 async def station_video(seed: PrefetchListing, copies: list[dict]) -> str | None:
     """A video of the seed song, to start YouTube Music's station from: the seed itself when it is a video (YouTube and
     YouTube Music share ids), else a stored copy's, else a YouTube Music result with the song's title and artist. A
@@ -525,89 +554,135 @@ async def station_video(seed: PrefetchListing, copies: list[dict]) -> str | None
     return next((l.id for l in found if spotify_import.core_title(l.title) == core and artists_match(l.artists, artists)), None)
 
 
+
+
 @app.post("/radio")
 async def radio(body: RadioRequest, request: Request,
                 user: Annotated[User, Depends(per_account("radio"))]) -> RadioResponse:
-    """More songs to keep playing, seeded from the last song the user chose (MUS-3).
+    """More songs to keep playing, from the song the person put on (MUS-3, services/autoplay.py): more of its artist, their
+    circle, and the song's station, new songs first.
 
-    YouTube Music's station, started from a video of the song (station_video); JioSaavn's own station only for a song
-    with no such video. YouTube's Mix was asked first on 13-14 Oct: it follows the uploader's channel (12-13
-    of its first 15 songs by the seed artist, all plain videos), and 75% of the 106 videos it played were skipped
-    (#24). YouTube Music's station spreads artists itself (14-20 in 25, measured on six seeds).
+    The seed is the last song of the queue. When autoplay gave it in this sitting, the songs start from the one the person
+    chose instead (taste.thread), so a long sitting stays where it was put.
+    YouTube Music's station is read from a video of the song (station_video); JioSaavn's own only for a song with none.
+    YouTube's Mix was asked first on 13-14 Oct: it follows the uploader's channel, and 75% of what it played was skipped (#24).
 
-    Dropped: the seed and the app's exclude list. With skip_recent (on unless the app turned it off) also the account's
-    last 50 played songs, and songs heard in the last 14 days go after all the others (services/autoplay.py). The station
-    is read in full (STATION_DEPTH), so a station asked again (the next refill, the song played another day) gives songs
-    not heard lately first. Read only to its 22nd song, refills
-    shrank (20, 16.5, 15.3, 13.7 songs) and a song played again after an hour of Autoplay got 1 to 3 (17 Oct).
-    The reply keeps the station's order (rank_songs groups duplicates). 200 with fewer songs (possibly none: the app
-    stops asking) is a normal answer; 502 only when the station was unreachable.
+    Dropped: the seed and the app's exclude list, and the last 50 songs played. `skip_recent` is still sent by apps up to
+    0.7.0 and no longer read: off, it gave the same songs over and over.
+    200 with fewer songs (possibly none: the app stops asking) is a normal answer; 502 only when nothing could be read.
     """
     async with request.app.state.pool.connection() as conn:
-        copies = await library.copies_of(conn, body.seed.source, body.seed.source_id)
-        heard = await library.heard_songs(conn, user.id) if body.skip_recent else []
-    video = await station_video(body.seed, copies)
-    source, seed_id = ("ytmusic", video) if video else (body.seed.source, body.seed.source_id)
-    exclude = {(ref.source, ref.source_id) for ref in body.exclude}
-    exclude |= {(body.seed.source, body.seed.source_id), (source, seed_id)}
-    # the anchors' stations are read while the seed's is, so the mix costs no more time than the slower of them
-    anchor_stations = asyncio.create_task(read_anchor_stations(request, user, seed_id)) if body.skip_recent else None
-    try:
-        # one extra listing: every station leads with its own seed
-        # with a history, the whole station is read: that is where the songs you have not heard lately are
-        depth = STATION_DEPTH if heard else min(body.limit + 1 + len(exclude), STATION_DEPTH)
-        listings = await SOURCES[source].radio(seed_id, depth)
-    except SourceUnavailable as e:
-        logger.warning("%s unavailable while seeding radio from %r: %s", source, seed_id, e)
-        if anchor_stations is not None:
-            anchor_stations.cancel()
+        chosen = await taste.thread(conn, user.id, f"{body.seed.source}:{body.seed.source_id}",
+                                    [f"{ref.source}:{ref.source_id}" for ref in body.exclude])
+        seed = PrefetchListing(source=chosen[0], source_id=chosen[1]) if chosen else body.seed
+        copies = await library.copies_of(conn, seed.source, seed.source_id)
+        last = await library.copies_of(conn, body.seed.source, body.seed.source_id) if chosen else copies
+        known = autoplay.Known(await library.heard_songs(conn, user.id), await taste.given_lately(conn, user.id))
+        taken = await taste.artists(conn, user.id)
+    video = await station_video(seed, copies)
+    source, seed_id = ("ytmusic", video) if video else (seed.source, seed.source_id)
+    exclude = {(ref.source, ref.source_id) for ref in [*body.exclude, body.seed, seed]} | {(source, seed_id)}
+    artist_id = next((c["artist_ids"][0] for c in copies if c["source"] == "ytmusic" and c["artist_ids"]), None)
+    read = await world.read_world(SOURCES[source].radio, source, seed_id, artist_id, taken)
+    if read is None:
         raise HTTPException(status_code=502, detail=f"{source} is unavailable right now")
     # a video's id is the same on YouTube and YouTube Music: a song played as either is excluded
-    allowed = lambda l: (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude
-    kept = autoplay.fresh_first([l for l in listings if allowed(l)], heard)
-    origins: dict[tuple[str, str], str] = {}
-    if anchor_stations is not None:     # the same switch as "not what you just heard": autoplay that is about you
-        others = [autoplay.fresh_first([l for l in found if allowed(l) and l.id != video], heard)
-                  for video, found in await anchor_stations]
-        if any(others):
-            mixed = taste.interleave([kept, *others], taste.PATTERN, key = lambda l: (l.source, l.id))
-            kept, origins = [l for _, l in mixed], {(l.source, l.id): "seed" if i == 0 else "anchor" for i, l in mixed}
-    songs = rank_songs([kept[: body.limit]])
-    remember_served(request, songs)
-    await note_served(request, user, songs, origins)
+    allowed = lambda songs: [l for l in songs if (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude]
+    names = [read.artist] if read.artist else copies[0]["artists"] if copies else []
+    picked = autoplay.pick(allowed(read.songs), [allowed(songs) for songs in read.circle], allowed(read.station), known,
+                           body.limit, seed_artist = (names or [None])[0],
+                           playing = last[0]["artists"][0] if last and last[0]["artists"] else None)
+    songs = [to_song([listing]) for _, listing in picked]
+    await with_stored_copies(request, songs)
+    await note_served(request, user, songs, [kind for kind, _ in picked], f"{seed.source}:{seed.source_id}")
     return RadioResponse(songs = songs)
 
 
-async def read_anchor_stations(request: Request, user: User, seed_id: str) -> list[tuple[str, list[Listing]]]:
-    """The stations of songs this person has lately finished or liked (services/taste.py), as (video, songs). Nothing to go
-    on, a song with no video, or a station that cannot be read, leaves fewer or none: never an error, since it is a
-    bonus on the seed's station."""
+async def note_served(request: Request, user: User, songs: list[Song], kinds: list[str], thread: str) -> None:
+    """Keep what autoplay gave and where each song came from, to judge it by (taste.outcomes). Never fails autoplay."""
     try:
         async with request.app.state.pool.connection() as conn:
-            videos = taste.choose(await taste.anchors(conn, user.id, {seed_id}), taste.ANCHORS)
-
-        async def read(video: str) -> tuple[str, list[Listing]]:
-            try:
-                return video, await ytmusic.radio(video, taste.ANCHOR_DEPTH)
-            except Exception as e:
-                logger.warning("autoplay: anchor station %r unavailable: %s", video, e)
-                return video, []
-
-        return list(await asyncio.gather(*(read(v) for v in videos)))
-    except Exception as e:
-        logger.warning("autoplay: no anchors this time: %s", e)
-        return []
-
-
-async def note_served(request: Request, user: User, songs: list[Song], origins: dict[tuple[str, str], str]) -> None:
-    """Keep what autoplay gave and where each song came from, to judge the mix by (taste.outcomes). Never fails autoplay."""
-    try:
-        given = [(next((origins[(l.source, l.id)] for l in song.listings if (l.source, l.id) in origins), "seed"),
-                  [f"{l.source}:{l.id}" for l in song.listings]) for song in songs]
-        async with request.app.state.pool.connection() as conn:
-            await taste.record_served(conn, user.id, given)
+            await taste.record_served(conn, user.id, [(kind, [f"{l.source}:{l.id}" for l in song.listings])
+                                                      for kind, song in zip(kinds, songs)], thread)
     except Exception as e:
         logger.warning("autoplay: could not record what was given: %s", e)
+
+
+# ---------- Home and Search: what the server knows of the person (services/home.py) ----------
+
+@app.get("/home")
+async def home_shelves(request: Request, user: Annotated[User, Depends(per_account("home"))]) -> HomeShelves:
+    async with request.app.state.pool.connection() as conn:
+        return await home.shelves(conn, user.id)
+
+
+@app.get("/start")
+async def start_song(request: Request, user: Annotated[User, Depends(per_account("home"))]) -> LibrarySong:
+    """One song to press play on; the app plays it and autoplay goes on from it. 404 until there is one they love."""
+    async with request.app.state.pool.connection() as conn:
+        song = await home.start(conn, user.id)
+    if song is None:
+        raise HTTPException(status_code=404, detail="Nothing to start with yet")
+    return song
+
+
+@app.get("/discover")
+async def discover_songs(request: Request, user: Annotated[User, Depends(per_account("mood"))]) -> list[Song]:
+    """Songs by artists new to them, the same all day."""
+    songs = [to_song([listing]) for listing in await home.discover(request.app.state.pool, user.id)]
+    remember_served(request, songs)
+    return songs
+
+
+@app.post("/searched")
+async def add_searched(body: ListingsRequest, request: Request, user: Annotated[User, Depends(per_account("searched"))]) -> SongRef:
+    """A song found by searching: played, liked or queued from the results."""
+    async with request.app.state.pool.connection() as conn:
+        listings = await library.trusted_listings(conn, request.app.state.served, body.listings)
+        song_id = await library.resolve_song(conn, listings)
+        await home.add_searched(conn, user.id, song_id)
+    return SongRef(song_id = song_id)
+
+
+@app.get("/searched")
+async def get_searched(request: Request, user: Annotated[User, Depends(per_account("home"))],
+                       limit: Annotated[int, Query(ge=1, le=200)] = 50) -> list[LibrarySong]:
+    async with request.app.state.pool.connection() as conn:
+        return await home.searched_songs(conn, user.id, limit)
+
+
+@app.delete("/searched", status_code = 204)
+@app.delete("/searched/{song_id}", status_code = 204)
+async def forget_searched(request: Request, user: Annotated[User, Depends(per_account("searched"))], song_id: UUID | None = None) -> Response:
+    async with request.app.state.pool.connection() as conn:
+        await home.forget_searched(conn, user.id, song_id)
+    return Response(status_code = 204)
+
+
+@app.get("/mood")
+async def songs_for_a_mood(words: Annotated[str, Query(min_length=1, max_length=120)], request: Request,
+                           user: Annotated[User, Depends(per_account("mood"))]) -> list[Song]:
+    """Songs for a mood, or for any words about one (services/moods.py)."""
+    try:
+        songs = await moods.songs_for(words)
+    except SourceUnavailable as e:
+        logger.warning("moods: %s", e)
+        raise HTTPException(status_code=502, detail="Playlists are unavailable right now")
+    async with request.app.state.pool.connection() as conn:
+        known, taken = autoplay.Known(await library.heard_songs(conn, user.id), set()), await taste.artists(conn, user.id)
+    songs = [to_song([listing]) for listing in moods.choose(songs, known, taken, 40)]
+    await with_stored_copies(request, songs)
+    return songs
+
+
+@app.post("/translate")
+async def translate_lyrics(body: TranslateRequest, user: Annotated[User, Depends(per_account("translate"))]) -> TranslateResponse:
+    try:
+        lines, same = await translate.translate(body.title, body.artists, body.lines, body.target)
+    except SourceUnavailable as e:
+        logger.warning("translate: %s", e)
+        raise HTTPException(status_code=502, detail="Google Translate is unavailable right now")
+    return TranslateResponse(lines=lines, same=same)
 
 
 # ---------- library ----------

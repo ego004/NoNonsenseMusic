@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from music_backend.core.http_client import SharedClient
 from music_backend.models import AlbumDetail, AlbumRef, ArtistDetail, ArtistRef, Listing
 from music_backend.core.settings import settings
-from music_backend.services.matching import to_song
+from music_backend.services.matching import artists_match, core_title, to_song
 from music_backend.sources import SongNotFound, SourceUnavailable, SourceBlocked
 
 SEARCH_URL = "https://www.jiosaavn.com/api.php"
@@ -39,6 +39,19 @@ async def search(query: str) -> list[Listing]:
             logger.warning("JioSaavn: skipped a bad result %s", result.get("id"))
             continue
     return listings
+
+
+async def language_of(title: str, artists: list[str]) -> str | None:
+    """JioSaavn's label for the song's language ("hindi", "punjabi", "haryanvi"), or None when it does not have the song."""
+    params = SEARCH_PARAMS | PREAMBLE_PARAMS | {"q": f"{core_title(title)} {(artists or [''])[0]}".strip()}
+    for result in (await http.get(SEARCH_URL, params = params)).json().get("results", []):
+        try:
+            found = to_listing(result)
+        except (ValidationError, KeyError):
+            continue
+        if core_title(found.title) == core_title(title) and artists_match(found.artists, artists):
+            return (result.get("language") or "").lower() or None
+    return None
 
 
 async def search_albums(query: str) -> list[AlbumRef]:

@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import logging
+from dataclasses import dataclass
 import re
 import threading
 import time
@@ -99,8 +100,9 @@ def parsed_identity(row: dict, names: list[str], *, artists: list | None = None,
             "kind" : KINDS.get(row.get("videoType")) or kind, "year" : to_year(year or row.get("year"))}
 
 
-async def top_result(query: str) -> Listing | None:
-    """YouTube Music's own first choice (its unfiltered search's "Top result") when it is a song or video, else None.
+async def top_result(query: str) -> Listing | ArtistRef | None:
+    """YouTube Music's own first choice (its unfiltered search's "Top result") when it is a song, a video or an artist, else
+    None: a playlist, for words that name nothing ("sad punjabi").
 
     It reads typos, artist names and popularity, and finds a song that is there only as a music video: "pasoori" is
     Ali Sethi and Shae Gill's Coke Studio video, missing from the songs-only search (#25). One more request per search,
@@ -111,13 +113,18 @@ async def top_result(query: str) -> Listing | None:
     return top_listing(r.json())
 
 
-def top_listing(response: dict) -> Listing | None:
-    """The top-result card of an unfiltered search reply as a listing. Its subtitle reads "Song • Artist • 5:21" or
+def top_listing(response: dict) -> Listing | ArtistRef | None:
+    """The top-result card of an unfiltered search reply as a listing, or the artist it is. Its subtitle reads "Song • Artist • 5:21" or
     "Video • Artist • 1B views • 4:37"."""
     tabs = response.get("contents", {}).get("tabbedSearchResultsRenderer", {}).get("tabs", [])
     sections = tabs[0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"] if tabs else []
     card = next((section["musicCardShelfRenderer"] for section in sections if "musicCardShelfRenderer" in section), None)
-    watch = ((card or {}).get("onTap") or {}).get("watchEndpoint") or {}
+    tap = (card or {}).get("onTap") or {}
+    page = tap.get("browseEndpoint") or {}
+    if (page.get("browseEndpointContextSupportedConfigs", {}).get("browseEndpointContextMusicConfig", {}).get("pageType")
+            == "MUSIC_PAGE_TYPE_ARTIST"):
+        return ArtistRef(source = "ytmusic", id = page["browseId"], name = card["title"]["runs"][0]["text"], image = artwork(card))
+    watch = tap.get("watchEndpoint") or {}
     kind = watch.get("watchEndpointMusicSupportedConfigs", {}).get("watchEndpointMusicConfig", {}).get("musicVideoType")
     if kind not in TOP_KINDS or not watch.get("videoId"):
         return None
@@ -489,6 +496,68 @@ async def get_artist(artist_id: str) -> ArtistDetail | None:
         songs = songs,
         albums = albums,
     )
+
+
+@dataclass(frozen=True)
+class ArtistPage:
+    """What autoplay reads of an artist's page: the list all their songs are in, and the artists related to them."""
+    name: str
+    list_id: str | None
+    related: list[tuple[str, str]]          # (id, name)
+
+
+LIST_SONGS = 100            # one page of a playlist
+
+
+async def artist_page(artist_id: str) -> ArtistPage | None:
+    """An artist's page (0.3 s); None for an id that is no artist's."""
+    page = await asyncio.to_thread(get_artist_page, artist_id)
+    if page is None:
+        return None
+    related = [(r["browseId"], r["title"]) for r in (page.get("related") or {}).get("results") or [] if r.get("browseId") and r.get("title")]
+    return ArtistPage(page["name"], (page.get("songs") or {}).get("browseId"), related)
+
+
+async def playlist_songs(list_id: str) -> list[Listing]:
+    """A playlist's first songs (0.4-0.9 s); an artist's, most played first, when it is the list their page links to."""
+    def read() -> list[dict]:
+        try:
+            return client().get_playlist(list_id, limit = LIST_SONGS).get("tracks") or []
+        except Exception as e:
+            raise SourceUnavailable(f"YouTube Music: {e}") from e
+    return playlist_listings(await asyncio.to_thread(read))
+
+
+PLAYLISTS = 12              # playlists read for a mood
+
+
+async def playlists_called(words: str) -> list[str]:
+    """The ids of the playlists YouTube Music finds for these words: people's own first, then its editors'."""
+    def find(kind: str) -> list[str]:
+        return [row["browseId"] for row in client().search(words, filter = kind, limit = 20) if row.get("browseId")]
+    try:
+        people, editors = await asyncio.gather(asyncio.to_thread(find, "community_playlists"), asyncio.to_thread(find, "featured_playlists"))
+    except Exception as e:
+        raise SourceUnavailable(f"YouTube Music: {e}") from e
+    return list(dict.fromkeys([*people[:PLAYLISTS - 3], *editors[:3], *people, *editors]))[:PLAYLISTS]
+
+
+def playlist_listings(rows: list[dict]) -> list[Listing]:
+    """A playlist's rows as listings, each video once; one with no video or no length cannot be played and is left out."""
+    listings, seen = [], set()
+    for row in rows:
+        try:
+            if not row.get("videoId") or not row.get("duration_seconds") or row["videoId"] in seen or row.get("isAvailable") is False:
+                continue
+            seen.add(row["videoId"])
+            title, names = named(row)
+            listings.append(Listing(source = "ytmusic", id = row["videoId"], title = title, artists = names,
+                                    album = (row.get("album") or {}).get("name"), duration = row["duration_seconds"],
+                                    popularity = None, image = thumb_url(row.get("thumbnails")), explicit = row.get("isExplicit"),
+                                    **parsed_identity(row, names)))
+        except (KeyError, TypeError, ValueError) as e:
+            logger.warning("YouTube Music: skipped a bad playlist track: %r", e)
+    return listings
 
 
 def get_artist_page(artist_id: str) -> dict | None:

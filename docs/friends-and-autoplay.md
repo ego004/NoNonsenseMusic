@@ -25,14 +25,19 @@ the feed every 30 s while they are open and not at all otherwise.
 
 ## Autoplay that listens to you
 
-The station is YouTube Music's radio, started from one song: the last the person chose. That song may be a one-off (a song
-for a friend) and then colours everything after. So `POST /radio` (when `skip_recent` is on, as it is by default) also reads
-the stations of up to two **taste anchors**, songs the person finished or liked in the last 45 days, and mixes them in turns
-(`services/taste.py`): half from the song they chose, a quarter from each anchor. A person with no history, a song with no
-YouTube video, or an anchor station that cannot be read gets exactly what they got before.
+What to play next is picked from three places (`services/world.py` reads them, `services/autoplay.py` picks): the artist you
+put on, all their songs; their circle, the artists YouTube Music calls related; and the song's station. They take turns,
+with two more kinds: a favourite (liked, or finished twice) and a forgotten song (heard through once, never liked), neither
+heard for two weeks.
 
-A song scores 1 for each finish, 3 if liked, less 0.5 for each time it was left in its first 20 s; at least 1 counts, the best
-six are the pool, two are drawn at random (so a refill is not the same two every time).
+- **New songs first.** What you played in the last 14 days comes only when nothing else is left, your last 50 songs never.
+- **Never the same artist twice in a row**, the playing song counted. Right after a song by the same artist, a song was
+  kept 74% of the time, any other 85%; from the second song on it made no difference (2,502 songs that played by
+  themselves, 24 Dec). The apps' shuffle and the moods do the same.
+- **The circle is drawn, not fixed** (Thompson sampling): artists you finish come up more, ones you leave less, and ones
+  you never tried still get turns.
+- **A sitting stays where you put it.** A refill starts from the song you chose, not from the last one autoplay gave.
+- Some artists have no page on YouTube Music, or nobody related: the station then has the circle's turns.
 
 **Why not a recommender trained on everyone's listening** (measured on this server's own history, read-only, 19 Dec): there
 are four active listeners. Of 178 songs a person met for the first time, friends' plays covered 7% and session co-plays 1%;
@@ -40,15 +45,15 @@ the artist they had played before predicted their reaction no better than 0.585 
 or Gorse are fine, but the data, not the algorithm, is the limit. YouTube Music's station already is a recommender trained
 on billions of listens, so it is kept.
 
-**Judging the mix.** Each song autoplay gives is recorded in `autoplay_served` with its origin (`seed` or `anchor`), so the
-two can be compared for the same person in the same sitting. After some weeks:
+**Judging it.** Each song autoplay gives is recorded in `autoplay_served` with where it came from. One command, which only
+reads, prints how listening goes for each person and how autoplay's songs were received:
 
 ```
-cd backend && uv run python -m music_backend.services.taste 30
+cd backend && uv run python -m music_backend.services.sittings 30
 ```
 
-prints, per origin, how many songs were given, played, finished, left within 20 s and liked (judged in the 12 hours after).
-Raise the anchors' share only if their finish rate is higher; a few hundred songs per side are needed to say anything.
+Run it before and after a change. Before building an idea, test it on the history first: "offer four songs after three skips"
+had the right song 12% of the time and was dropped.
 
 ## Tables added (migrations 0009 and 0010)
 
@@ -56,4 +61,4 @@ Raise the anchors' share only if their finish rate is higher; a few hundred song
 |---|---|
 | `users.share_activity` | boolean, default true: friends see what this person plays |
 | `avatars` | one row per person with a picture: `image` (cleaned bytes), `content_type`, `version` (counts up with every change; it is in the picture's address) |
-| `autoplay_served` | one row per song autoplay gave: `user_id`, `origin` (`seed`/`anchor`), `keys` (every copy as `source:id`), `served_at`. Kept 90 days. |
+| `autoplay_served` | one row per song autoplay gave: `user_id`, `origin` (where it came from), `keys` (every copy as `source:id`), `served_at`. Kept 90 days. |

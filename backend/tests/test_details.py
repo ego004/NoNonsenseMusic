@@ -167,3 +167,58 @@ def test_the_album_endpoint_is_rate_limited_per_account(client, monkeypatch):
     r = client.get("/album/jiosaavn/19531208")
     assert r.status_code == 429
     assert r.headers.get("retry-after")
+
+
+# ---------- a page's songs carry the copies already stored (23 Dec) ----------
+# The apps show a song as liked when any of its copies is one that was liked. A page has one source's copy of a song, often
+# not the one that was liked from a search, so the heart was missing on it.
+
+def listing(source, id, title, duration, artists=("The Weeknd",)):
+    return Listing(source=source, id=id, title=title, artists=list(artists), album="After Hours", duration=duration, popularity=None)
+
+
+def like(client, monkeypatch, *copies):
+    async def as_sent(conn, served, listings):
+        return listings
+    from music_backend.services import library
+    monkeypatch.setattr(library, "trusted_listings", as_sent)
+    assert client.post("/liked", json={"listings": [c.model_dump() for c in copies]}).status_code == 200
+
+
+def keys(song: dict) -> set[tuple[str, str]]:
+    return {(l["source"], l["id"]) for l in song["listings"]}
+
+
+def page(client, monkeypatch, *songs) -> list[dict]:
+    set_get(monkeypatch, ytmusic, "get_artist", ArtistDetail(source="ytmusic", id="UC1", name="The Weeknd", songs=[to_song([s]) for s in songs]))
+    return client.get("/artist/ytmusic/UC1").json()["songs"]
+
+
+def test_a_liked_song_is_known_on_the_artist_page_by_another_copy(client, monkeypatch):
+    like(client, monkeypatch, listing("jiosaavn", "liked-joined", "Joined Song", 200))
+    song, = page(client, monkeypatch, listing("ytmusic", "page-joined", "Joined Song", 202))
+    assert keys(song) == {("ytmusic", "page-joined"), ("jiosaavn", "liked-joined")}
+    assert song["best"]["id"] == "page-joined"                      # the page's own copy still plays first
+
+
+def test_a_page_song_of_unknown_length_is_known_too(client, monkeypatch):
+    """YouTube Music's artist page has no lengths; one that could not be found is 0."""
+    like(client, monkeypatch, listing("jiosaavn", "liked-nolength", "Song Without Length", 200))
+    song, = page(client, monkeypatch, listing("ytmusic", "page-nolength", "Song Without Length", 0))
+    assert ("jiosaavn", "liked-nolength") in keys(song)
+
+
+def test_another_recording_is_not_joined(client, monkeypatch):
+    like(client, monkeypatch, listing("jiosaavn", "liked-short", "Two Lengths", 200), )
+    like(client, monkeypatch, listing("jiosaavn", "liked-other", "Same Title Elsewhere", 200, ["Someone Else Entirely"]))
+    longer, other = page(client, monkeypatch, listing("ytmusic", "page-long", "Two Lengths", 420),
+                         listing("ytmusic", "page-other", "Same Title Elsewhere", 200))
+    assert keys(longer) == {("ytmusic", "page-long")} and keys(other) == {("ytmusic", "page-other")}
+
+
+def test_a_liked_song_is_known_on_the_album_page(client, monkeypatch):
+    like(client, monkeypatch, listing("ytmusic", "liked-album", "Album Joined", 180))
+    set_get(monkeypatch, jiosaavn, "get_album", AlbumDetail(source="jiosaavn", id="a1", title="After Hours", artists=["The Weeknd"],
+                                                            songs=[to_song([listing("jiosaavn", "page-album", "Album Joined", 181)])]))
+    song, = client.get("/album/jiosaavn/a1").json()["songs"]
+    assert ("ytmusic", "liked-album") in keys(song)

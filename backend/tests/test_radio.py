@@ -24,6 +24,7 @@ def client(monkeypatch):
     for module in (jiosaavn, ytmusic):
         monkeypatch.setattr(module, "radio", empty_radio)
     monkeypatch.setattr(ytmusic, "search", no_results)
+    monkeypatch.setattr(ytmusic, "artist_page", no_artist)         # the station alone: test_taste.py has the artist's songs
     monkeypatch.setattr(jiosaavn, "get_song", unknown_song)
     from music_backend.main import app
     with TestClient(app) as client:
@@ -33,6 +34,10 @@ def client(monkeypatch):
 
 async def empty_radio(source_id: str, limit: int = 25) -> list[Listing]:
     return []
+
+
+async def no_artist(artist_id: str) -> None:
+    return None
 
 
 async def no_results(query: str) -> list[Listing]:
@@ -73,7 +78,6 @@ def test_radio_keeps_the_station_order_and_drops_the_seed(client, monkeypatch):
     songs = r.json()["songs"]
     assert [s["best"]["id"] for s in songs] == ["s2", "s3"]        # the seed never comes back
     assert [s["title"] for s in songs] == ["Starboy", "Save Your Tears"]   # station order kept
-    assert all(s["score"] > 0 for s in songs)                      # RRF ranked, not raw listings
 
 
 def test_radio_drops_the_app_exclude_list(client, monkeypatch):
@@ -93,9 +97,6 @@ def test_radio_also_drops_your_last_plays_from_the_database(client, monkeypatch)
     assert stored.status_code == 200
     r = client.post("/radio", json=radio())
     assert [s["best"]["id"] for s in r.json()["songs"]] == ["fresh"]
-    # Settings › Playback › Autoplay, "Skip songs played lately" off: it may come back
-    r = client.post("/radio", json=radio() | {"skip_recent": False})
-    assert [s["best"]["id"] for s in r.json()["songs"]] == ["played", "fresh"]
 
 
 def store(client, *listings):
@@ -138,8 +139,8 @@ def test_radio_asks_youtube_musics_station_from_the_songs_own_video(client, monk
 def test_radio_a_video_seed_starts_the_station_itself(client, monkeypatch):
     for source in ("ytmusic", "youtube"):                           # one id space: a plain video starts it too
         asked = asking(monkeypatch, ytmusic, [listing("from-ytm")])
-        client.post("/radio", json=radio(seed_source=source, seed_id="J7p4bzqLvCw"))
-        assert asked == ["J7p4bzqLvCw"]
+        client.post("/radio", json=radio(seed_source=source, seed_id=f"J7p4bz-{source}"))
+        assert asked == [f"J7p4bz-{source}"]
 
 
 def test_radio_finds_the_video_of_a_stored_song_only_jiosaavn_has(client, monkeypatch):
@@ -200,7 +201,7 @@ def test_radio_drops_a_song_played_as_its_plain_youtube_copy(client, monkeypatch
 
 def test_radio_reads_the_station_past_what_it_drops(client, monkeypatch):
     # the next refill asks for the same song's station: its next songs lie past the 30 already queued (17 Oct)
-    from music_backend.main import STATION_DEPTH
+    from music_backend.services.world import SHALLOW, STATION_DEPTH
     station = [ytmusic_copy("seed", "Seed")] + [Listing(source="ytmusic", id=f"v{i:02}", title=f"Song {i}", artists=[f"A{i}"],
                                                         album=None, duration=200, popularity=None) for i in range(60)]
     asked = []
@@ -214,7 +215,7 @@ def test_radio_reads_the_station_past_what_it_drops(client, monkeypatch):
     assert [s["best"]["id"] for s in r.json()["songs"]] == [f"v{i:02}" for i in range(30, 50)]
     many = [{"source": "jiosaavn", "source_id": str(i)} for i in range(100)]
     client.post("/radio", json=radio(seed_source="ytmusic", seed_id="seed", exclude=many, limit=50))
-    assert asked == [20 + 1 + 31, STATION_DEPTH]                     # the queued songs and the seed; then at most 150
+    assert asked == [SHALLOW, STATION_DEPTH]    # read whole, its next songs lie past those queued; and kept for the next refill
 
 
 def test_radio_respects_the_limit(client, monkeypatch):
@@ -285,8 +286,8 @@ def test_radio_puts_what_you_heard_lately_last_the_longest_ago_first(client, mon
     played(client, ten, 10), played(client, three, 3), played(client, month, 40), played(client, now)
     set_radio(monkeypatch, jiosaavn, [listing("seed"), three, ten, now, copy_of("new1", "Never Heard One"), month,
                                       copy_of("new2", "Never Heard Two")])
-    # not heard for over two weeks counts as new again; what was just played is not given at all
-    assert ids(client.post("/radio", json=radio())) == ["new1", "month", "new2", "ten", "three"]
+    # what was just played is not given at all; songs never heard come first, then the one not heard for over two weeks
+    assert ids(client.post("/radio", json=radio())) == ["new1", "new2", "month", "ten", "three"]
 
 
 def test_radio_a_station_you_have_heard_all_of_is_not_empty(client, monkeypatch):
@@ -302,4 +303,5 @@ def test_radio_knows_a_just_played_song_from_another_copy(client, monkeypatch):
     set_radio(monkeypatch, jiosaavn, [listing("seed"), copy_of("other-upload", "Night Harbour", "ytmusic"),
                                       copy_of("remix", "Night Harbour - Remix", "ytmusic")])
     assert ids(client.post("/radio", json=radio())) == ["remix"]                 # a remix is another song
-    assert ids(client.post("/radio", json=radio() | {"skip_recent": False})) == ["other-upload", "remix"]
+    # apps up to 0.7.0 send skip_recent; off, it let through what was just played, over and over (24 Dec)
+    assert ids(client.post("/radio", json=radio() | {"skip_recent": False})) == ["remix"]

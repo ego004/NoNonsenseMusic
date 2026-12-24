@@ -295,10 +295,33 @@ def test_a_failing_top_result_leaves_the_search_as_it_was(client, monkeypatch):
     assert [s["title"] for s in r.json()["songs"]] == ["Blinding Lights"]
 
 
-def test_a_search_for_albums_only_never_asks_for_the_top_result(client, monkeypatch):
+def test_a_search_for_artists_only_never_asks_for_the_top_result(client, monkeypatch):
     asked = []
     async def spy(query: str) -> None:
         asked.append(query)
     monkeypatch.setattr(ytmusic, "top_result", spy)
-    assert client.get("/search", params={"q": "after hours", "filter": "albums"}).status_code == 200
+    assert client.get("/search", params={"q": "after hours", "filter": "artists"}).status_code == 200
     assert asked == []
+
+
+@pytest.mark.parametrize("top,q,mix", [
+    (ArtistRef(source="ytmusic", id="UC1", name="DIVINE"), "divine", False),                       # an artist is named
+    (Listing(source="ytmusic", id="t", title="Tadipaar", artists=["MC STAN"], album=None, duration=467, popularity=None), "tadipaar", False),      # a song is
+    (Listing(source="ytmusic", id="s", title="Softly", artists=["Karan Aujla"], album=None, duration=155, popularity=None), "karan aujla softly", False),
+    (Listing(source="ytmusic", id="r", title="Stress Relief", artists=["late night drive home"], album=None, duration=209, popularity=None), "late night drive", True),
+    (None, "sad punjabi", True),                                                                   # a playlist, or nothing
+])
+def test_a_mix_is_offered_when_the_words_name_no_artist_or_song(client, monkeypatch, top, q, mix):
+    async def card(query: str):
+        return top
+    monkeypatch.setattr(ytmusic, "top_result", card)
+    set_search(monkeypatch, ytmusic, [listing("ytmusic", "y1", "Kohinoor", ["DIVINE"], 225)])
+    assert client.get("/search", params={"q": q}).json()["mix"] is mix
+
+
+def test_the_artist_youtube_music_means_has_their_songs_first(client, monkeypatch):
+    async def card(query: str):
+        return ArtistRef(source="ytmusic", id="UC1", name="DIVINE")
+    monkeypatch.setattr(ytmusic, "top_result", card)
+    set_search(monkeypatch, ytmusic, [listing("ytmusic", "y1", "Divine", ["Bir"], 180), listing("ytmusic", "y2", "Kohinoor", ["DIVINE"], 225)])
+    assert [s["title"] for s in client.get("/search", params={"q": "divine"}).json()["songs"]] == ["Kohinoor", "Divine"]

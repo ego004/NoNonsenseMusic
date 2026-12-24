@@ -1,97 +1,95 @@
-"""Autoplay that listens to you (19 Dec 2026): what a person has lately taken to, and how autoplay's songs were received.
+"""What autoplay knows of a person (services/autoplay.py): the artists they take to, what it gave them lately, which song a
+sitting started from, and how its songs were received.
 
-The station is YouTube Music's own, a recommender trained on billions of listens. It starts from one song: the last the
-person chose, which may be a one-off (a song for a friend) and then colours everything after. So next to it, stations
-start from two songs the person has finished or liked in the last 45 days (the anchors), mixed in turns: half from the
-song they chose, a quarter from each anchor.
-
-Learning from our own users' plays instead was measured first, and does not work at this size: see tests/test_taste.py.
-What is kept for later is the record of what was given and what became of it (`record_served`, `outcomes`), so the
-share of the mix can be set from evidence: a song from each side is given to the same person in the same sitting."""
+A recommender trained on our own users' plays was measured first and does not work at this size (tests/test_taste.py).
+Their plays are used for what they do say: which artists this person finishes and which they leave."""
 import logging
-import random
-from collections.abc import Callable, Sequence
-from typing import TypeVar
+from datetime import timedelta
 from uuid import UUID
 
 from psycopg import AsyncConnection
 
+from music_backend.services.matching import artist_key
+
 logger = logging.getLogger(__name__)
 
-ANCHORS = 2               # stations started from songs the person has taken to
-ANCHOR_DEPTH = 40         # songs read from an anchor's station (the seed's is read in full)
-POOL = 6                  # the best-liked few songs, of which ANCHORS are drawn: not the same two at every refill
-WINDOW_DAYS = 45
-PATTERN = [0, 1, 0, 2]    # whose turn it is: the seed's station, the first anchor's, the seed's, the second's
+WINDOW_DAYS = 90          # plays that say what a person takes to
+GIVEN_DAYS = 14           # a song given is held back this long, whether or not it was reached
+SITTING_GAP = timedelta(minutes=30)     # nothing played for this long: a new sitting
 KEEP_DAYS = 90            # how long the record of what was given is kept
 RESULT_HOURS = 12         # a song given is judged by what the person did with it in the 12 hours after
 
-T = TypeVar("T")
 
-
-def choose(pool: list[T], n: int) -> list[T]:
-    """n of the pool, at random (a function so a test can pick the first)."""
-    return random.sample(pool, min(n, len(pool)))
-
-
-def interleave(lists: Sequence[Sequence[T]], pattern: Sequence[int], key: Callable[[T], object] = lambda x: x) -> list[tuple[int, T]]:
-    """The lists' songs in the order the pattern gives their turns, as (index of its list, song). A song a list's turn
-    would give that another already gave is passed over; a list that has run out loses its turns, and the others go on."""
-    given: set = set()
-    cursors = [0] * len(lists)
-    out: list[tuple[int, T]] = []
-    while True:
-        gave = False
-        for index in pattern:
-            if index >= len(lists):
-                continue
-            items = lists[index]
-            while cursors[index] < len(items) and key(items[cursors[index]]) in given:
-                cursors[index] += 1
-            if cursors[index] < len(items):
-                item = items[cursors[index]]
-                cursors[index] += 1
-                given.add(key(item))
-                out.append((index, item))
-                gave = True
-        if not gave:
-            return out
-
-
-async def anchors(conn: AsyncConnection, user_id: UUID, skip: set[str]) -> list[str]:
-    """Video ids of the songs this person has taken to lately, the best first, at most POOL: a song counts for each time they
-    finished it (1), liked it (3), less 0.5 for each time they left it in its first 20 s, and must score at least 1.
-    Only a song with a YouTube video can start a station. `skip`: video ids that never do (the seed's)."""
+async def artists(conn: AsyncConnection, user_id: UUID) -> dict[str, tuple[float, float]]:
+    """For each artist this person played in WINDOW_DAYS, by artist_key: how often they finished a song of theirs (a like
+    counts as two), and how often they left one within 20 s."""
     rows = await (await conn.execute(
-        """WITH mine AS (
-                 SELECT e.song_id,
-                        count(*) FILTER (WHERE e.type = 'finish') AS finishes,
-                        count(*) FILTER (WHERE e.type = 'skip' AND e.position < 20) AS early_skips
-                   FROM events e
-                  WHERE e.user_id = %(user)s AND e.at > now() - make_interval(days => %(days)s)
-                  GROUP BY e.song_id),
-              scored AS (
-                 SELECT m.song_id, m.finishes - 0.5 * m.early_skips + CASE WHEN k.song_id IS NULL THEN 0 ELSE 3 END AS score
-                   FROM mine m LEFT JOIN likes k ON k.user_id = %(user)s AND k.song_id = m.song_id)
-           SELECT v.source_id
-             FROM scored sc
-             JOIN LATERAL (SELECT l.source_id FROM listings l
-                            WHERE l.song_id = sc.song_id AND l.source IN ('ytmusic', 'youtube') AND l.source_id <> ALL(%(skip)s)
-                            ORDER BY (l.source = 'ytmusic') DESC, l.created_at LIMIT 1) v ON true
-            WHERE sc.score >= 1
-            ORDER BY sc.score DESC, sc.song_id
-            LIMIT %(pool)s""",
-        {"user": user_id, "days": WINDOW_DAYS, "skip": list(skip), "pool": POOL})).fetchall()
-    return [r["source_id"] for r in rows]
+        """WITH mine AS (SELECT song_id, count(*) FILTER (WHERE type = 'finish') AS good,
+                                count(*) FILTER (WHERE type = 'skip' AND position < 20) AS bad
+                           FROM events WHERE user_id = %(user)s AND at > now() - make_interval(days => %(days)s)
+                          GROUP BY song_id)
+           SELECT s.artists[1] AS name, sum(m.good) + 2 * count(k.song_id) AS good, sum(m.bad) AS bad
+             FROM mine m JOIN songs s ON s.id = m.song_id
+             LEFT JOIN likes k ON k.user_id = %(user)s AND k.song_id = m.song_id
+            WHERE s.artists[1] IS NOT NULL
+            GROUP BY s.artists[1]""", {"user": user_id, "days": WINDOW_DAYS})).fetchall()
+    taken: dict[str, tuple[float, float]] = {}
+    for r in rows:                                  # one artist under two spellings: "MC STAN" and "MC Stan"
+        good, bad = taken.get(artist_key(r["name"]), (0, 0))
+        taken[artist_key(r["name"])] = (good + float(r["good"]), bad + float(r["bad"]))
+    return taken
 
 
-async def record_served(conn: AsyncConnection, user_id: UUID, given: list[tuple[str, list[str]]]) -> None:
-    """Keep what was given: for each song its origin ('seed' or 'anchor') and every copy's "source:id". Anything older
-    than KEEP_DAYS goes."""
+async def artist_ids(conn: AsyncConnection, user_id: UUID) -> dict[str, str]:
+    """YouTube Music's id for each artist they finished or liked a song of in WINDOW_DAYS, by name."""
+    rows = await (await conn.execute(
+        """SELECT DISTINCT ON (s.artists[1]) s.artists[1] AS name, l.artist_ids[1] AS id
+             FROM (SELECT song_id FROM events WHERE user_id = %(user)s AND type = 'finish' AND at > now() - make_interval(days => %(days)s)
+                   UNION SELECT song_id FROM likes WHERE user_id = %(user)s) m
+             JOIN songs s ON s.id = m.song_id JOIN listings l ON l.song_id = s.id AND l.source = 'ytmusic'
+            WHERE l.artist_ids[1] IS NOT NULL AND s.artists[1] IS NOT NULL
+            ORDER BY s.artists[1], l.created_at DESC""", {"user": user_id, "days": WINDOW_DAYS})).fetchall()
+    return {r["name"]: r["id"] for r in rows}
+
+
+async def given_lately(conn: AsyncConnection, user_id: UUID) -> set[tuple[str, str]]:
+    """Every copy of the songs autoplay gave this person in GIVEN_DAYS. A song given and not reached was given again at
+    the next refill: 980 songs given in four days were 551 (24 Dec)."""
+    rows = await (await conn.execute(
+        """SELECT DISTINCT unnest(keys) AS key FROM autoplay_served
+            WHERE user_id = %s AND served_at > now() - make_interval(days => %s)""", [user_id, GIVEN_DAYS])).fetchall()
+    return {tuple(r["key"].split(":", 1)) for r in rows}
+
+
+async def thread(conn: AsyncConnection, user_id: UUID, seed: str, queue: list[str]) -> tuple[str, str] | None:
+    """The song this sitting started from, when the seed ("source:id") is one autoplay gave in it; None when the person
+    chose the seed. A refill's `queue` holds other songs of the sitting; a song put on from a search starts a new one.
+
+    A refill's seed is the last song of the queue, given by autoplay itself, so every refill moved one step from what the
+    person put on. The sitting is over once SITTING_GAP passed without anything played."""
+    row = await (await conn.execute(
+        """SELECT g.thread, g.served_at FROM autoplay_served g
+            WHERE g.user_id = %(user)s AND %(seed)s = ANY(g.keys) AND g.thread IS NOT NULL AND g.served_at > now() - interval '12 hours'
+              AND EXISTS (SELECT 1 FROM autoplay_served o WHERE o.user_id = g.user_id AND o.thread = g.thread AND o.id <> g.id
+                             AND o.served_at > now() - interval '12 hours' AND o.keys && %(queue)s::text[])
+            ORDER BY g.served_at DESC, g.id DESC LIMIT 1""", {"user": user_id, "seed": seed, "queue": queue})).fetchone()
+    if row is None:
+        return None
+    times = [r["at"] for r in await (await conn.execute(
+        "SELECT at FROM events WHERE user_id = %s AND at > %s ORDER BY at", [user_id, row["served_at"]])).fetchall()]
+    now = (await (await conn.execute("SELECT now() AS now")).fetchone())["now"]
+    if any(b - a > SITTING_GAP for a, b in zip([row["served_at"], *times], [*times, now])):
+        return None
+    return tuple(row["thread"].split(":", 1))
+
+
+async def record_served(conn: AsyncConnection, user_id: UUID, given: list[tuple[str, list[str]]], thread: str) -> None:
+    """Keep what was given: for each song where it came from (autoplay.Kind) and every copy's "source:id", and the song
+    the sitting started from. Anything older than KEEP_DAYS goes."""
     if given:
         async with conn.cursor() as cur:
-            await cur.executemany("INSERT INTO autoplay_served (user_id, origin, keys) VALUES (%s, %s, %s)",
-                                  [(user_id, origin, keys) for origin, keys in given])
+            await cur.executemany("INSERT INTO autoplay_served (user_id, origin, keys, thread) VALUES (%s, %s, %s, %s)",
+                                  [(user_id, origin, keys, thread) for origin, keys in given])
     await conn.execute("DELETE FROM autoplay_served WHERE user_id = %s AND served_at < now() - make_interval(days => %s)",
                        [user_id, KEEP_DAYS])
 
@@ -125,28 +123,3 @@ async def outcomes(conn: AsyncConnection, days: int = 30) -> dict[str, dict[str,
         t["skipped"] += r["skipped"] and not r["finished"]
         t["liked"] += r["liked"]
     return totals
-
-
-if __name__ == "__main__":      # uv run python -m music_backend.services.taste [days]: how the mix has been received
-    import asyncio
-    import sys
-
-    from psycopg.rows import dict_row
-
-    from music_backend.core import db
-
-    async def report(days: int) -> None:
-        async with await AsyncConnection.connect(db.DATABASE_URL, row_factory=dict_row) as conn:
-            totals = await outcomes(conn, days)
-        print(f"Autoplay's songs of the last {days} days, by where they came from (judged in the {RESULT_HOURS} h after):")
-        print(f"{'origin':8} {'given':>6} {'played':>7} {'finished':>9} {'left <20s':>10} {'liked':>6}   finished/played   left/played")
-        for origin in ("seed", "anchor"):
-            t = totals.get(origin)
-            if t is None:
-                print(f"{origin:8} {'-':>6}")
-                continue
-            ratio = lambda a, b: f"{a / b:5.0%}" if b else "    -"
-            print(f"{origin:8} {t['served']:6} {t['played']:7} {t['finished']:9} {t['skipped']:10} {t['liked']:6}"
-                  f"   {ratio(t['finished'], t['played']):>15}   {ratio(t['skipped'], t['played']):>11}")
-
-    asyncio.run(report(int(sys.argv[1]) if len(sys.argv) > 1 else 30))

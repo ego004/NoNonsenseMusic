@@ -91,6 +91,30 @@ class Song(BaseSong):
     # when true, so every other reply that carries songs stays as it was
     in_library: bool = Field(default = False, exclude_if = lambda in_library: not in_library)
 
+class Mood(BaseModel):
+    name : str
+    words : str                     # what GET /mood is asked with
+
+
+class HomeShelves(BaseModel):
+    """Home's own shelves (services/home.py)."""
+    back : list[LibrarySong]        # lately liked or searched for
+    missed : list[LibrarySong]      # liked or once heard through, and not heard for a month
+    moods : list[Mood]
+
+
+class TranslateRequest(BaseModel):
+    title : str = Field(max_length = 300)
+    artists : list[str] = Field(max_length = 30)
+    lines : list[Annotated[str, Field(max_length = 1000)]] = Field(min_length = 1, max_length = 500)
+    target : str = Field(pattern = r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
+
+
+class TranslateResponse(BaseModel):
+    lines : list[str]               # one for each line asked; '' where there is nothing to show
+    same : bool                     # the lyrics are in that language already
+
+
 class SearchSourceInfo(BaseModel):
     source : SourceName
     healthy : bool
@@ -181,6 +205,8 @@ class SearchResponse(BaseModel):
     songs : list[Song]
     albums : list[Album] = []
     artists : list[Artist] = []
+    # the words name no artist or song: they may describe a mood, and the apps offer a mix for them (GET /mood)
+    mix : bool = True
 
 
 EventType = Literal["play", "skip", "finish"]
@@ -189,6 +215,10 @@ EventType = Literal["play", "skip", "finish"]
 class ListingsRequest(BaseModel):
     # IDs are assigned lazily: the app sends the song's listings, the server finds or creates the song
     listings : list[ListingIn] = Field(min_length = 1, max_length = MAX_LISTINGS)
+
+
+class ListingsResponse(BaseModel):
+    listings : list[Listing]
 
 
 class EventRequest(ListingsRequest):
@@ -283,7 +313,7 @@ class RadioRequest(BaseModel):
 
     exclude holds the ids already in the queue, played ones too, so the station does not
     repeat them. The server also excludes the account's last 50 played songs (a skipped song was
-    played first), unless skip_recent is off (Settings › Playback › Autoplay).
+    played first). skip_recent: sent by apps up to 0.7.0, no longer read.
     """
     seed : PrefetchListing
     exclude : list[PrefetchListing] = Field(default = [], max_length = 100)

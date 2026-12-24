@@ -1,13 +1,12 @@
-"""Autoplay that listens to you (19 Dec 2026): next to the station of the song you chose, stations of two songs you have
-lately finished or liked, mixed in turns; and a record of which songs autoplay gave and how each was received, so the
-mix is judged on what people do with it.
+"""Autoplay from the server's side (24 Dec 2026): it starts from the song the person put on and stays there, reads that
+artist's songs and circle, and keeps what it gave and how each song was received. What it picks: test_autoplay.py.
 
 Why not a recommender trained on everyone's listening: measured on this server's own history, what one person had
 played before predicted their reaction to a song new to them no better than 0.585 (0.5 is a coin) and other friends'
 plays covered 7% of the songs a person met for the first time (session co-plays: 1%): there are four active
-listeners. YouTube Music's station is already such a recommender, trained on billions of listens, so the station is
-kept and what changes is what it starts from. No network: each source's `radio` is replaced."""
+listeners. No network: each source's functions are replaced."""
 import asyncio
+import time
 
 import psycopg
 import pytest
@@ -33,7 +32,7 @@ def client(monkeypatch):
     monkeypatch.setattr(db, "DATABASE_URL", TEST_URL)
     for module in (jiosaavn, ytmusic):
         monkeypatch.setattr(module, "radio", empty_radio)
-    monkeypatch.setattr(taste, "choose", lambda pool, n: pool[:n])            # the best first, not a draw
+    monkeypatch.setattr(ytmusic, "artist_page", no_artist)
     from music_backend.main import app
     with TestClient(app) as client:
         with psycopg.connect(TEST_URL) as conn:
@@ -44,6 +43,10 @@ def client(monkeypatch):
 
 async def empty_radio(source_id, limit=25):
     return []
+
+
+async def no_artist(artist_id):
+    return None
 
 
 def stations(monkeypatch, by_video: dict):
@@ -79,87 +82,188 @@ def served(origin=None):
     return [r for r in rows if origin in (None, r[0])]
 
 
-# ---------- the mix ----------
+# ---------- the thread: a sitting stays where it was put ----------
 
-def test_in_turns_a_list_gives_what_the_others_have_not_used_and_gives_way_when_it_runs_out():
-    seed, a, b = ["s1", "s2", "s3"], ["a1", "x"], ["b1"]
-    assert taste.interleave([seed, a, b], pattern=[0, 1, 0, 2]) == [
-        (0, "s1"), (1, "a1"), (0, "s2"), (2, "b1"), (0, "s3"), (1, "x")]
-    assert taste.interleave([["x", "y"], ["y", "z"]], pattern=[0, 1]) == [(0, "x"), (1, "y"), (1, "z")], \
-        "a song another list already gave is not given twice"
-    assert taste.interleave([["p", "q"]], pattern=[0, 1, 0, 2]) == [(0, "p"), (0, "q")]
-    assert taste.interleave([], pattern=[0]) == []
+def by(artist, n, artist_id=None):
+    return Listing(source="ytmusic", id=f"{artist}{n}", title=f"{artist} song {n}", artists=[artist], album=None, duration=200,
+                   popularity=None, artist_ids=[artist_id or f"UC{artist}"])
 
 
-def test_songs_you_took_to_lately_start_stations_next_to_the_one_you_chose(client, monkeypatch):
-    a, b = song("anchor-a"), song("anchor-b")
-    heard(client, a)
-    heard(client, b)
-    like(client, b)                                                      # b: finished and liked, the best liked
-    stations(monkeypatch, {
-        "v-seed": [song("v-seed")] + [song(f"s{i}") for i in range(1, 7)],
-        "anchor-a": [a] + [song(f"a{i}") for i in range(1, 4)],
-        "anchor-b": [b] + [song(f"b{i}") for i in range(1, 4)],
-    })
-    assert ask(client) == ["s1", "b1", "s2", "a1", "s3", "b2", "s4", "a2", "s5", "b3", "s6", "a3"], \
-        "half from the song you chose, a quarter from each of the two you took to"
-    assert [r[0] for r in served()] == ["seed", "anchor"] * 6, "and each song's origin is kept, in the order given"
-    assert ["ytmusic:b1"] == [k for r in served("anchor") for k in r[1] if k == "ytmusic:b1"]
+def artists(monkeypatch, songs: dict, related: dict | None = None) -> list[str]:
+    """YouTube Music's artists: how many songs each has, and who is related to whom. Returns the ids asked for."""
+    asked = []
+
+    async def fake(artist_id):
+        asked.append(artist_id)
+        name = artist_id.removeprefix("UC")
+        if isinstance(songs.get(name), Exception):
+            raise songs[name]
+        if name not in songs:
+            return None
+        return ytmusic.ArtistPage(name, name, [(f"UC{r}", r) for r in (related or {}).get(name, [])])
+
+    async def its_list(list_id):
+        return [by(list_id, n) for n in range(songs[list_id])]
+    monkeypatch.setattr(ytmusic, "artist_page", fake)
+    monkeypatch.setattr(ytmusic, "playlist_songs", its_list)
+    return asked
 
 
-def test_a_person_with_no_taste_to_go_on_gets_the_station_as_before(client, monkeypatch):
-    stations(monkeypatch, {"v-seed": [song("v-seed"), song("s1"), song("s2")]})
-    heard(client, song("skipped-a-lot"), "skip", 5)
-    assert ask(client) == ["s1", "s2"]
-    assert {r[0] for r in served()} == {"seed"}
+def names(got):
+    return {id.rstrip("0123456789") for id in got}
 
 
-def test_songs_only_jiosaavn_has_cannot_start_a_youtube_station_and_skipped_ones_do_not_count(client, monkeypatch):
-    heard(client, song("jio-only", source="jiosaavn"))                   # no video to start a station from
-    for _ in range(3):
-        heard(client, song("not-for-me"), "skip", 4)
-    heard(client, song("not-for-me"))                                    # finished once, skipped three times: below 1
-    stations(monkeypatch, {"v-seed": [song("v-seed"), song("s1")], "not-for-me": [song("n1")]})
-    assert ask(client) == ["s1"]
+def test_it_plays_the_artist_and_their_circle(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0), *(by(f"Hit{'abcdefgh'[n]}", n) for n in range(8))]})
+    artists(monkeypatch, {"Stan": 40, "Near": 30, "Close": 30}, {"Stan": ["Near", "Close"]})
+    got = ask(client, "Stan0", limit=20)
+    assert [r[0] for r in served()][:7] == ["artist", "circle", "artist", "circle", "station", "artist", "circle"], "and where each came from is kept"
+    assert {n[:3] for n in names(got)} == {"Sta", "Nea", "Clo", "Hit"} and "Stan0" not in got
 
 
-def test_a_station_that_cannot_be_read_does_not_spoil_the_rest(client, monkeypatch):
-    a, b = song("anchor-a"), song("anchor-b")
-    heard(client, a)
-    heard(client, b)
-    like(client, b)
-    stations(monkeypatch, {"v-seed": [song("v-seed"), song("s1"), song("s2")], "anchor-b": SourceUnavailable("down"),
-                           "anchor-a": [a, song("a1"), song("a2")]})
-    assert ask(client) == ["s1", "s2", "a1", "a2"], "the one that failed loses its turns; the other keeps its own"
+def test_a_refill_starts_from_the_song_you_put_on_not_from_the_last_one_it_gave(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0), by("Hit", 1)], "Near1": [by("Near", 1), by("Far", 1)]})
+    artists(monkeypatch, {"Stan": 60, "Near": 30, "Far": 30}, {"Stan": ["Near"], "Near": ["Far"]})
+    first = ask(client, "Stan0", limit=10)
+    last = [id for id in first if id.startswith("Near")][-1]
+    heard(client, by("Near", int(last.removeprefix("Near"))), "play", 0)
+    more = ask(client, last, limit=10, exclude=[{"source": "ytmusic", "source_id": id} for id in first])
+    assert sum(id.startswith("Stan") for id in more) >= 4 and "Far" not in names(more)
+    assert not set(first) & set(more)
 
-def test_the_anchors_stations_are_read_while_the_seeds_is_so_the_mix_costs_no_extra_time(client, monkeypatch):
-    import time
-    a, b = song("anchor-a"), song("anchor-b")
-    heard(client, a)
-    heard(client, b)
 
-    async def slow(source_id, limit=25):
-        await asyncio.sleep(0.4)                                          # each station takes 0.4 s to read
-        return [song(source_id), song(f"{source_id}-1"), song(f"{source_id}-2")]
-    monkeypatch.setattr(ytmusic, "radio", slow)
+def test_a_song_you_put_on_yourself_starts_a_new_thread(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)], "Far0": [by("Far", 0)]})
+    artists(monkeypatch, {"Stan": 30, "Far": 30})
+    ask(client, "Stan0", limit=10)
+    assert names(ask(client, "Far0", limit=10)) == {"Far"}
+
+
+def test_a_song_it_gave_that_you_then_put_on_yourself_starts_a_new_thread(client, monkeypatch):
+    """Put on from a search, the queue holds none of the sitting's other songs; a refill's queue does."""
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)]} | {f"Near{n}": [by("Near", n)] for n in range(30)})
+    artists(monkeypatch, {"Stan": 30, "Near": 30}, {"Stan": ["Near"]})
+    given = next(id for id in ask(client, "Stan0", limit=10) if id.startswith("Near"))
+    assert names(ask(client, given, limit=5, exclude=[{"source": "ytmusic", "source_id": given}])) == {"Near"}
+
+
+def test_after_a_break_the_song_it_gave_is_where_you_are_now(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)]} | {f"Near{n}": [by("Near", n)] for n in range(30)})
+    artists(monkeypatch, {"Stan": 30, "Near": 30}, {"Stan": ["Near"]})
+    first = ask(client, "Stan0", limit=10)
+    given, queue = next(id for id in first if id.startswith("Near")), [{"source": "ytmusic", "source_id": id} for id in first]
+    with psycopg.connect(TEST_URL) as conn:
+        conn.execute("UPDATE autoplay_served SET served_at = now() - interval '2 hours'")
+    assert names(ask(client, given, limit=5, exclude=queue)) == {"Near"}
+
+
+def test_songs_it_gave_and_you_did_not_reach_are_not_given_again(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)], "Stan1": [by("Stan", 1)]})
+    artists(monkeypatch, {"Stan": 42})
+    first, second = ask(client, "Stan0", limit=20), ask(client, "Stan0", limit=20)
+    assert not set(first) & set(second)
+
+
+# ---------- when something cannot be read ----------
+
+def test_an_artist_that_cannot_be_read_leaves_the_station(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0), by("Hit", 1), by("Other", 2)]})
+    artists(monkeypatch, {"Stan": SourceUnavailable("down")})
+    assert ask(client, "Stan0") == ["Hit1", "Other2"]
+
+
+def test_one_of_the_circle_that_cannot_be_read_does_not_spoil_the_rest(client, monkeypatch):
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)]})
+    artists(monkeypatch, {"Stan": 20, "Near": SourceUnavailable("down"), "Close": 20}, {"Stan": ["Near", "Close"]})
+    assert names(ask(client, "Stan0", limit=10)) == {"Stan", "Close"}
+
+
+def test_a_station_that_cannot_be_read_leaves_the_artist(client, monkeypatch):
+    seed = by("Stan", 0)
+    heard(client, seed)                                                  # stored, so its artist is known without the station
+    stations(monkeypatch, {"Stan0": SourceUnavailable("down")})
+    artists(monkeypatch, {"Stan": 20})
+    assert names(ask(client, "Stan0", limit=10)) == {"Stan"}
+
+
+def slowly(monkeypatch, name, seconds):
+    """Make a YouTube Music read take this long."""
+    quick = getattr(ytmusic, name)
+
+    async def slow(*a, **k):
+        await asyncio.sleep(seconds)
+        return await quick(*a, **k)
+    monkeypatch.setattr(ytmusic, name, slow)
+
+
+def test_the_station_and_the_artists_are_read_at_once_and_kept(client, monkeypatch):
+    heard(client, by("Stan", 0))
+    stations(monkeypatch, {"Stan0": [by("Stan", 0), by("Hit", 1)]})
+    asked = artists(monkeypatch, {"Stan": 60, "A": 20, "B": 20, "C": 20}, {"Stan": ["A", "B", "C"]})
+    for name in ("radio", "artist_page", "playlist_songs"):
+        slowly(monkeypatch, name, 0.25)
     began = time.perf_counter()
-    got = ask(client)
+    first = ask(client, "Stan0", limit=10)
     took = time.perf_counter() - began
-    assert len(got) == 6 and took < 0.7, f"{took:.2f} s: one after another would be 1.2 s"
+    assert took < 1.0, f"{took:.2f} s: page, then his songs with the circle's page and songs: 0.75; in a row 2.25"
+    assert names(first) >= {"Stan", "A"} and len(first) == 10
+    began = time.perf_counter()
+    ask(client, "Stan0", limit=10)
+    assert time.perf_counter() - began < 0.2 and sorted(asked) == ["UCA", "UCB", "UCC", "UCStan"]
 
 
-def test_the_seed_itself_is_never_an_anchor_and_a_song_in_two_stations_comes_once(client, monkeypatch):
-    seed_song, other = song("v-seed"), song("anchor-o")
-    heard(client, seed_song)
-    heard(client, other)
-    stations(monkeypatch, {"v-seed": [seed_song, song("s1"), song("both")], "anchor-o": [other, song("both"), song("o1")]})
-    assert ask(client) == ["s1", "both", "o1"]
+def test_it_answers_in_time_with_what_there_is_and_the_late_artist_plays_next_time(client, monkeypatch):
+    from music_backend.services import world
+    monkeypatch.setattr(world, "WITHIN", 0.4)
+    heard(client, by("Stan", 0))
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)]})
+    artists(monkeypatch, {"Stan": 60, "Late": 20}, {"Stan": ["Late"]})
+    quick = ytmusic.artist_page
+
+    async def late(artist_id):
+        await asyncio.sleep(0.8 if artist_id == "UCLate" else 0)
+        return await quick(artist_id)
+    monkeypatch.setattr(ytmusic, "artist_page", late)
+    began = time.perf_counter()
+    assert names(ask(client, "Stan0", limit=10)) == {"Stan"}
+    assert time.perf_counter() - began < 0.7
+    time.sleep(0.7)
+    assert "Late" in names(ask(client, "Stan0", limit=10))
 
 
-def test_with_skip_recent_off_there_is_no_mix(client, monkeypatch):
-    heard(client, song("anchor-a"))
-    stations(monkeypatch, {"v-seed": [song("v-seed"), song("s1")], "anchor-a": [song("anchor-a"), song("a1")]})
-    assert ask(client, skip_recent=False) == ["s1"]
+@pytest.mark.parametrize("page", ["none", "nobody related"])
+def test_with_no_circle_known_it_answers_with_the_stations_first_page_and_reads_on(client, monkeypatch, page):
+    """The rest of the station was waited for: 4.6 s (24 Dec)."""
+    from music_backend.services import world
+    monkeypatch.setattr(world, "WITHIN", 0.3)
+    whole = [by("Stan", 0), *(by(f"Hit{chr(97 + n % 26)}{chr(97 + n // 26)}", n) for n in range(150))]
+
+    async def radio(video_id, limit=100):
+        await asyncio.sleep(0 if limit <= world.SHALLOW else 0.8)
+        return whole[:limit]
+    monkeypatch.setattr(ytmusic, "radio", radio)
+    artists(monkeypatch, {} if page == "none" else {"Stan": 0})
+    began = time.monotonic()
+    first = ask(client, "Stan0", limit=25)
+    assert time.monotonic() - began < 0.7 and len(first) == 25
+    time.sleep(0.8)
+    more = [id for _ in range(2) for id in ask(client, "Stan0", limit=50)]
+    assert {whole[n].id for n in range(60, 100)} & set(more), "songs from past the first page"
+
+
+def test_the_database_takes_every_kind_of_song_autoplay_gives(client):
+    """A favourite was refused, and with it the whole answer's record: the sitting lost its thread (24 Dec)."""
+    from typing import get_args
+
+    from music_backend.services import autoplay
+    kinds = get_args(autoplay.Kind)
+
+    async def run():
+        async with await psycopg.AsyncConnection.connect(TEST_URL, row_factory=dict_row, autocommit=True) as conn:
+            user = (await (await conn.execute("SELECT id FROM users ORDER BY created_at DESC LIMIT 1")).fetchone())["id"]
+            await taste.record_served(conn, user, [(kind, [f"ytmusic:{kind}"]) for kind in kinds], "ytmusic:seed")
+    asyncio.run(run())
+    assert [r[0] for r in served()] == list(kinds)
 
 
 def test_the_record_that_cannot_be_written_does_not_stop_autoplay(client, monkeypatch):
@@ -171,29 +275,32 @@ def test_the_record_that_cannot_be_written_does_not_stop_autoplay(client, monkey
     assert ask(client) == ["s1"]
 
 
+def test_a_song_it_gives_carries_the_copies_you_liked(client, monkeypatch):
+    like(client, song("jio", "Stan song 7", source="jiosaavn").model_copy(update={"artists": ["Stan"]}))
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)]})
+    artists(monkeypatch, {"Stan": 12})
+    r = client.post("/radio", json={"seed": {"source": "ytmusic", "source_id": "Stan0"}, "limit": 25}).json()["songs"]
+    assert "jio" in [l["id"] for s in r if s["title"] == "Stan song 7" for l in s["listings"]]
+
+
 # ---------- how it was received ----------
 
 def test_what_people_did_with_the_songs_it_gave_is_counted_by_where_each_came_from(client, monkeypatch):
-    a, b = song("anchor-a"), song("anchor-b")
-    heard(client, a)
-    heard(client, b)
-    like(client, b)
-    stations(monkeypatch, {"v-seed": [song("v-seed")] + [song(f"s{i}") for i in range(1, 5)],
-                           "anchor-a": [a] + [song(f"a{i}") for i in range(1, 3)],
-                           "anchor-b": [b] + [song(f"b{i}") for i in range(1, 3)]})
-    ask(client)                                                          # s1 b1 s2 a1 s3 b2 s4 a2
-    heard(client, song("s1"), "play", 0)
-    heard(client, song("s1"), "finish", 190)                             # a seed song, heard through
-    heard(client, song("s2"), "play", 0)
-    heard(client, song("s2"), "skip", 6)                                 # a seed song, dropped at once
-    heard(client, song("b1"), "play", 0)
-    heard(client, song("b1"), "finish", 190)
-    like(client, song("b1"))                                             # an anchor song, heard through and liked
-    heard(client, song("a1"), "play", 0)                                 # an anchor song, started and not decided
+    stations(monkeypatch, {"Stan0": [by("Stan", 0)]})
+    artists(monkeypatch, {"Stan": 20, "Near": 20}, {"Stan": ["Near"]})
+    got = ask(client, "Stan0", limit=10)
+    a, b, *_ = [id for id in got if id.startswith("Stan")]
+    c = next(id for id in got if id.startswith("Near"))
+    copy = lambda id: by(id.rstrip("0123456789"), int(id.lstrip("StanNear")))
+    heard(client, copy(a), "play", 0), heard(client, copy(a), "finish", 190)
+    heard(client, copy(b), "play", 0), heard(client, copy(b), "skip", 6)
+    heard(client, copy(c), "play", 0), heard(client, copy(c), "finish", 190), like(client, copy(c))
 
     async def run():
         async with await psycopg.AsyncConnection.connect(TEST_URL, row_factory=dict_row) as conn:
-            return await taste.outcomes(conn, days=1)
-    counts = asyncio.run(run())
-    assert counts["seed"] == {"served": 4, "played": 2, "finished": 1, "skipped": 1, "liked": 0}
-    assert counts["anchor"] == {"served": 4, "played": 2, "finished": 1, "skipped": 0, "liked": 1}
+            return await taste.outcomes(conn, days=1), await taste.artists(conn, (await (await conn.execute(
+                "SELECT user_id FROM events LIMIT 1")).fetchone())["user_id"])
+    counts, taken = asyncio.run(run())
+    assert counts["artist"] == {"served": 5, "played": 2, "finished": 1, "skipped": 1, "liked": 0}
+    assert counts["circle"] == {"served": 5, "played": 1, "finished": 1, "skipped": 0, "liked": 1}
+    assert taken == {"stan": (1, 1), "near": (3, 0)}, "a like counts as two finishes"

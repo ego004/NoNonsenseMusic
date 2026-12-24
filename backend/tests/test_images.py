@@ -36,6 +36,6 @@ def test_largest_changes_nothing_twice():
 def test_an_artist_shows_the_real_photo_not_jiosaavns_silhouette():
     group = [ArtistRef(source="jiosaavn", id="1", name="MC STAN", image="https://www.jiosaavn.com/_i/3.0/artist-default-music.png"),
              ArtistRef(source="ytmusic", id="UC1", name="MC STAN", image="https://lh3.googleusercontent.com/p=w120-h120-l90-rj")]
-    artist = to_artist(group)
+    artist = to_artist(group, [0] * len(group))
     assert artist.best.source == "jiosaavn"                           # JioSaavn's copy still opens the artist page
     assert artist.image == "https://lh3.googleusercontent.com/p=w1200-h1200-l90-rj"

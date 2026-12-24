@@ -4,11 +4,11 @@ import pytest
 import json
 from pathlib import Path
 
-from music_backend.services.matching import (artists_by_name, artists_match, by_relevance, coverage, group_listings, interleave,
-                                merge_youtube, normalise, pick_best, rank_albums, rank_artists, rank_songs, same_recording,
+from music_backend.services.matching import (albums_by_name, artists_by_name, artists_match, by_relevance, coverage, group_listings, interleave,
+                                merge_youtube, normalise, pick_best, rank_albums, rank_artists, rank_songs, same_artist, same_recording,
                                 same_video, to_song)
 from music_backend.sources import jiosaavn, ytmusic
-from music_backend.models import Listing
+from music_backend.models import ArtistRef, Listing
 
 
 def make(title, artists, duration, source="jiosaavn", popularity=None):
@@ -453,3 +453,87 @@ def test_the_artist_named_as_typed_comes_first():
     # named as typed before a name that only has it (two artists: neither name is part of the other)
     exact = rank_artists([[artist_ref("jiosaavn", "3", "Dheeraj Tadipar"), artist_ref("jiosaavn", "4", "Tadipaar")]])
     assert [a.name for a in artists_by_name(exact, "tadipaar")] == ["Tadipaar", "Dheeraj Tadipar"]
+
+
+# ---------- the artist typed is the artist shown (23 Dec) ----------
+
+def named_artist(source: str, name: str) -> ArtistRef:
+    return ArtistRef(source=source, id=f"{source}-{name}", name=name)
+
+
+def pictured(name: str) -> ArtistRef:
+    return ArtistRef(source="ytmusic", id=f"ytmusic-{name}", name=name, image=f"https://images.test/{name}.jpg")
+
+
+def test_a_credit_line_with_no_picture_is_not_shown_beside_artists_that_have_one():
+    """64% of the first six artists shown for 40 names (24 Dec): "Pritam & Arijit Singh", "Stan MC", never a real page."""
+    ranked = rank_artists([[named_artist("jiosaavn", "Pritam & Arijit Singh"), named_artist("jiosaavn", "Arijit Singh AI")],
+                           [pictured("Arijit Singh"), pictured("Atif Aslam")]])
+    assert [a.name for a in artists_by_name(ranked, "arijit singh")] == ["Arijit Singh", "Atif Aslam"]
+
+
+def test_the_artist_typed_is_shown_without_a_picture_and_so_is_everyone_when_nobody_has_one():
+    small = rank_artists([[named_artist("jiosaavn", "Tadipaar"), named_artist("jiosaavn", "Tadipaar & Co")], [pictured("MC STAN")]])
+    assert [a.name for a in artists_by_name(small, "tadipaar")] == ["Tadipaar", "MC STAN"]
+    nobody = rank_artists([[named_artist("jiosaavn", "Dheeraj Tadipar"), named_artist("jiosaavn", "Tadipar Boys")]])
+    assert len(artists_by_name(nobody, "tadipaar")) == 2
+
+
+def test_an_artists_own_albums_come_before_albums_named_after_them():
+    """"mc stan" (24 Dec): eight albums by other people with his name in the title, and none of his."""
+    albums = rank_albums([[album_ref("ytmusic", "1", "The Mc Stan song", ["Akkiiionthebeat"]),
+                           album_ref("ytmusic", "2", "Mc Stan Type Beat", ["Smoky Beats"]),
+                           album_ref("ytmusic", "3", "Nanchaku", ["Seedhe Maut, MC STAN"]),
+                           album_ref("ytmusic", "4", "INSAAN", ["MC STAN"])]])
+    assert [a.title for a in albums_by_name(albums, "mc stan")] == ["INSAAN", "Nanchaku", "The Mc Stan song", "Mc Stan Type Beat"]
+
+
+def test_when_an_artist_is_meant_an_album_only_named_after_them_is_not_theirs():
+    albums = rank_albums([[album_ref("ytmusic", "1", "MC STAN", ["Nehgo Beats"]), album_ref("ytmusic", "2", "INSAAN", ["MC STAN"]),
+                           album_ref("ytmusic", "3", "MC STAN", ["MC STAN"])]])
+    assert [a.best.id for a in albums_by_name(albums, "mc stan", artist="MC STAN")] == ["2", "3", "1"]
+    assert [a.best.id for a in albums_by_name(albums, "mc stan")] == ["1", "2", "3"]
+    assert [a.best.id for a in albums_by_name(albums, "mc stann", artist="MC STAN")] == ["2", "3", "1"], "a typo YouTube Music reads"
+
+
+def test_when_an_artist_is_meant_their_songs_come_before_songs_of_that_name():
+    """"divine" (24 Dec): "Divine" by Bir came before every song by DIVINE."""
+    song, own, shared = [rank_songs([[l]])[0] for l in (yt("Divine", ["Bir"], 180, 90), yt("Kohinoor", ["DIVINE"], 181, 80),
+                                                        yt("Mere Gully Mein", ["Naezy", "DIVINE"], 182, 70))]
+    assert [s.title for s in by_relevance([song, own, shared], "divine", artist="DIVINE")] == ["Kohinoor", "Mere Gully Mein", "Divine"]
+    assert by_relevance([song, own, shared], "divine")[0] is song
+
+
+def test_an_album_typed_keeps_its_place_beside_an_artist_of_that_name():
+    albums = rank_albums([[album_ref("ytmusic", "1", "Starboy", ["The Weeknd"]), album_ref("ytmusic", "2", "Vol. 1", ["Starboy"]),
+                           album_ref("ytmusic", "3", "Other", ["Someone"])]])
+    assert [a.title for a in albums_by_name(albums, "starboy")] == ["Starboy", "Vol. 1", "Other"]
+    assert [a.title for a in albums_by_name(albums, "something else")] == ["Starboy", "Vol. 1", "Other"]
+
+
+def searched(query: str, jiosaavn: list[str], ytmusic: list[str]):
+    return artists_by_name(rank_artists([[named_artist("jiosaavn", n) for n in jiosaavn],
+                                         [named_artist("ytmusic", n) for n in ytmusic]]), query)
+
+
+def test_an_artist_is_not_swallowed_by_a_duo_with_their_name_in_it():
+    """JioSaavn lacks Destroy Lonely and answered "Destroy Lonely & Nezzus" first: he was joined to it and shown as it."""
+    found = searched("destroy lonely", ["Destroy Lonely & Nezzus", "Destroyed Lonely", "DestroyLonely"], ["Destroy Lonely", "Ken Carson"])
+    assert found[0].name == "Destroy Lonely"
+    assert found[0].best.source == "ytmusic"
+    assert "Destroy Lonely & Nezzus" in [a.name for a in found]        # still there, as itself
+
+
+def test_a_one_name_artist_is_not_swallowed_by_a_full_name():
+    found = searched("kankan", ["Kankan Dasgupta", "Kankana", "Kankanat Angkanajerathiti"], ["KANKAN", "Summrs"])
+    assert found[0].name == "KANKAN"
+
+
+def test_the_same_artist_from_both_sources_is_still_one():
+    found = searched("mc stan", ["MC STAN", "Matthew Stanley McCroskey"], ["MC Stan", "Emiway Bantai"])
+    assert [a.name for a in found].count("MC STAN") == 1
+    assert {ref.source for ref in found[0].listings} == {"jiosaavn", "ytmusic"}
+
+
+def test_a_topic_channel_is_its_artist():
+    assert same_artist(named_artist("youtube", "The Weeknd - Topic"), named_artist("ytmusic", "The Weeknd"))

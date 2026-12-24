@@ -15,13 +15,14 @@ Test accounts are named test-<random>; their rows are deleted once all tests hav
 """
 from uuid import uuid4
 
+import os
 import psycopg
 import pytest
 
 from music_backend.core import db
 from music_backend.services import auth, library
 
-TEST_URL = "postgresql:///music_test"      # the test database, not a library database: tests write and delete
+TEST_URL = f"postgresql:///{os.environ.get('MUSIC_TEST_DB', 'music_test')}"      # the test database, not a library database: tests write and delete
 
 
 @pytest.fixture

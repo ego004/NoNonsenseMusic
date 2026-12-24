@@ -47,6 +47,10 @@ LIMITS: dict[str, tuple[int, int]] = {
     "album": (60, 60),                  # GET /album: each one asks a source for a full track list
     "artist": (60, 60),                 # GET /artist: each one may fan out to several album pages
     "radio": (30, 60),                  # POST /radio: each one asks a source for a station batch
+    "home": (60, 60),                   # Home's shelves, the start song and the search history: queries only
+    "searched": (120, 60),
+    "mood": (20, 60),                   # GET /mood and /discover: each one reads a dozen playlists or artists
+    "translate": (30, 60),              # POST /translate: three requests to Google and JioSaavn, once a song
     "jam": (20, 60),                    # POST /jam and /jam/join: opening rooms, not the controls inside them
     "recovery_codes": (5, 900),         # replacing codes is sensitive even after a password check
     "playlist_create": (30, 3600),      # POST /playlists: each one adds a row for good

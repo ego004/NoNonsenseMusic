@@ -190,6 +190,9 @@ async def merge_songs(conn: AsyncConnection, from_id: UUID, into_id: UUID, why: 
         await conn.execute("""INSERT INTO likes (user_id, song_id, liked_at)
                               SELECT user_id, %s, liked_at FROM likes WHERE song_id = %s ON CONFLICT DO NOTHING""",
                            [into_id, from_id])
+        await conn.execute("""INSERT INTO searched (user_id, song_id, searched_at)
+                              SELECT user_id, %s, searched_at FROM searched WHERE song_id = %s ON CONFLICT DO NOTHING""",
+                           [into_id, from_id])
         await conn.execute("""INSERT INTO song_merges (from_id, into_id, why, song, moved) VALUES (%s, %s, %s, %s::jsonb, %s::jsonb)""",
                            [from_id, into_id, why, json.dumps(song["row"]), json.dumps(moved)])
         await conn.execute("DELETE FROM songs WHERE id = %s", [from_id])      # its likes go with it: copied above
@@ -294,10 +297,10 @@ async def recent_songs(conn: AsyncConnection, user_id: UUID, limit: int = 50) ->
 
 
 async def copies_of(conn: AsyncConnection, source: str, source_id: str) -> list[dict]:
-    """Every stored copy (source, source_id, title, artists) of the song this copy belongs to, this one first; empty
+    """Every stored copy (source, source_id, title, artists, artist_ids) of the song this copy belongs to, this one first; empty
     when the copy was never stored."""
     return await (await conn.execute(
-        """SELECT l.source, l.source_id, l.title, l.artists FROM listings l
+        """SELECT l.source, l.source_id, l.title, l.artists, l.artist_ids FROM listings l
              JOIN listings seed ON seed.song_id = l.song_id
             WHERE seed.source = %(source)s AND seed.source_id = %(id)s
             ORDER BY (l.source = %(source)s AND l.source_id = %(id)s) DESC, l.source, l.source_id""",
@@ -305,17 +308,20 @@ async def copies_of(conn: AsyncConnection, source: str, source_id: str) -> list[
 
 
 async def heard_songs(conn: AsyncConnection, user_id: UUID) -> list[dict]:
-    """Every song played in the last RECENT_DAYS, the latest first: when, its title and artists, its copies' ids. What
-    autoplay holds back (services/autoplay.py)."""
+    """Every song played in the last RECENT_DAYS, the latest first: when, its title and artists, its copies' ids, and
+    whether they love it (liked it, or finished it twice) or finished it at all. What autoplay goes by (services/autoplay.py)."""
     return await (await conn.execute(
-        """WITH played AS (SELECT song_id, max(at) AS last FROM events
-                            WHERE user_id = %s AND type = 'play' AND at > now() - make_interval(days => %s)
+        """WITH played AS (SELECT song_id, max(at) FILTER (WHERE type = 'play') AS last, count(*) FILTER (WHERE type = 'finish') AS finishes
+                             FROM events WHERE user_id = %(user)s AND at > now() - make_interval(days => %(days)s)
                             GROUP BY song_id)
-           SELECT p.last, s.title, s.artists, array_agg(l.source) AS sources, array_agg(l.source_id) AS ids
+           SELECT s.id, p.last, s.title, s.artists, array_agg(l.source) AS sources, array_agg(l.source_id) AS ids,
+                  k.song_id IS NOT NULL AS liked, p.finishes >= 2 OR k.song_id IS NOT NULL AS loved, p.finishes > 0 AS finished
              FROM played p JOIN songs s ON s.id = p.song_id JOIN listings l ON l.song_id = s.id
-            GROUP BY s.id, p.last
+             LEFT JOIN likes k ON k.user_id = %(user)s AND k.song_id = s.id
+            WHERE p.last IS NOT NULL
+            GROUP BY s.id, p.last, p.finishes, k.song_id
             ORDER BY p.last DESC""",
-        [user_id, RECENT_DAYS])).fetchall()
+        {"user": user_id, "days": RECENT_DAYS})).fetchall()
 
 
 async def _with_listings(conn: AsyncConnection, rows: list[dict]) -> list[LibrarySong]:
@@ -376,6 +382,45 @@ async def stored_covers(conn: AsyncConnection, listings: list[Listing]) -> dict[
 LIBRARY_SONGS = 20
 # plays in RECENT_DAYS from which a song is yours without a like or a playlist: one play may be an accident
 PLAYS_THAT_MAKE_IT_YOURS = 3
+
+
+async def add_stored_copies(conn: AsyncConnection, songs: list[Song]) -> None:
+    """Give each song of a page (an artist's, an album's, a station's) the copies already stored of it, after its own.
+
+    A page has one source's copy, often not the one that was liked from a search. The apps know a liked song by its
+    copies, so its heart was missing there (23 Dec); and a song with one copy, which its source has taken down, had no
+    other to play. Read only: which stored song it is, is decided as resolve_song does (a copy in common, else the same
+    recording), and nothing is written. A length of 0 is one the page did not give: the stored song's is taken for it.
+    """
+    if not songs:
+        return
+    copies = [(song, listing) for song in songs for listing in song.listings]
+    linked = {(r["source"], r["source_id"]): r["song_id"] for r in await (await conn.execute(
+        """SELECT l.source, l.source_id, l.song_id FROM listings l
+             JOIN unnest(%s::text[], %s::text[]) AS k(source, source_id) ON (l.source, l.source_id) = (k.source, k.source_id)""",
+        [[l.source for _, l in copies], [l.id for _, l in copies]])).fetchall()}
+    cores = {id(song): core_title(song.title) for song in songs}
+    alike: dict[str, list[SimpleNamespace]] = {}
+    for stored in await recordings(conn, "s.core_title = ANY(%s)", [[core for core in cores.values() if core]]):
+        alike.setdefault(core_title(stored.title), []).append(stored)
+
+    def stored_song(song: Song) -> UUID | None:
+        known = next((linked[key] for key in ((l.source, l.id) for l in song.listings) if key in linked), None)
+        if known is not None:
+            return known
+        first = song.listings[0]
+        return next((c.id for c in alike.get(cores[id(song)], [])
+                     if same_recording(c, first if first.duration else first.model_copy(update = {"duration": c.duration}))), None)
+
+    found = {id(song): stored_song(song) for song in songs}
+    rows = await (await conn.execute("SELECT * FROM listings WHERE song_id = ANY(%s) ORDER BY created_at",
+                                     [list({song_id for song_id in found.values() if song_id})])).fetchall()
+    by_song: dict[UUID, list[Listing]] = {}
+    for row in rows:
+        by_song.setdefault(row["song_id"], []).append(_stored_listing(row))
+    for song in songs:
+        have = {(l.source, l.id) for l in song.listings}
+        song.listings = song.listings + [l for l in by_song.get(found[id(song)], []) if (l.source, l.id) not in have]
 
 
 async def matching_songs(conn: AsyncConnection, user_id: UUID, query: str, found: list[Song]) -> list[Song]:

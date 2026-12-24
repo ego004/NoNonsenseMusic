@@ -384,7 +384,7 @@ def coverage(query: str, song: Song, lead: bool = False, typing: bool = False) -
     return most / len(words)
 
 
-def by_relevance(songs: list[Song], query: str, typing: bool = False) -> list[Song]:
+def by_relevance(songs: list[Song], query: str, typing: bool = False, artist: str | None = None) -> list[Song]:
     """Songs that contain more of what was typed first, in steps of a fifth. Within a step, songs it names by their
     title or first artist before those it names only by a featured artist; within those, the order they had.
 
@@ -393,7 +393,10 @@ def by_relevance(songs: list[Song], query: str, typing: bool = False) -> list[So
     their features first: Gucci Mane's "Wake Up in the Sky" (with Kodak Black) for "kodak black", King's "KODAK" for
     "seedhe maut" (#25). A short query that every result contains keeps the order unchanged.
     """
-    return sorted(songs, key = lambda song: (-round(coverage(query, song, typing = typing) * 5),
+    # who YouTube Music says is meant: their songs first. "divine" gave "Divine" by Bir before any by DIVINE (24 Dec)
+    meant = artist and artist_key(artist)
+    return sorted(songs, key = lambda song: (bool(meant) and meant not in map(artist_key, song.artists),
+                                             -round(coverage(query, song, typing = typing) * 5),
                                              -round(coverage(query, song, lead = True, typing = typing) * 5)))
 
 
@@ -458,11 +461,19 @@ def same_album(a: AlbumRef, b: AlbumRef) -> bool:
 
 
 def same_artist(a: ArtistRef, b: ArtistRef) -> bool:
-    """Return True when two refs are the same artist: the name is the whole identity.
+    """Return True when two refs are the same artist: the name is the whole identity, however it is spaced, and a
+    plain-YouTube "The Weeknd - Topic" channel is The Weeknd.
 
-    A plain-YouTube "The Weeknd - Topic" channel still word-matches "The Weeknd".
+    One name inside another is someone else. Compared as a song's artists are (artists_match), "Destroy Lonely & Nezzus"
+    took in Destroy Lonely and "Kankan Dasgupta" took in KANKAN, so neither was in the results of his own name (23 Dec).
     """
-    return bool(a.name) and bool(b.name) and artists_match([a.name], [b.name])
+    name = artist_key(a.name)
+    return bool(name) and name == artist_key(b.name)
+
+
+def artist_key(name: str) -> str:
+    """An artist's name however it is written: "MC STAN", "MC Stan" and "mcstan" are one."""
+    return normalise(name.removesuffix(" - Topic")).replace(" ", "")
 
 
 def group_refs(items: list, same) -> list[list]:
@@ -501,8 +512,7 @@ def rank_artists(by_source: list[list[ArtistRef]]) -> list[Artist]:
     positions = {(ref.source, ref.id) : position
                  for refs in by_source for position, ref in enumerate(refs)}
     groups = group_refs(interleave(by_source), same_artist)
-    artists = [to_artist(group, sum(1 / (RRF_K + positions[(ref.source, ref.id)] + 1) for ref in group))
-               for group in groups]
+    artists = [to_artist(group, [positions[(ref.source, ref.id)] for ref in group]) for group in groups]
     return sorted(artists, key = lambda artist: artist.score, reverse = True)
 
 
@@ -510,17 +520,38 @@ def artists_by_name(artists: list[Artist], query: str) -> list[Artist]:
     """Artists whose name has more of what was typed first, then those whose name is more of what was typed (the
     artist named exactly first), in steps of a fifth; within a step, the order they had. "mc stan" ranked an artist named
     "Roderick Frank Standish, James Derrick Richard Standish, …" above MC STAN (15 Oct, #25)."""
-    typed = set(normalise(query).split())
-    def key(artist: Artist) -> tuple[int, int]:
+    typed, whole = set(normalise(query).split()), artist_key(query)
+    def key(artist: Artist) -> tuple[bool, int, int]:
         name = set(normalise(artist.name).split())
+        other = artist_key(artist.name) != whole      # "kankana" is a typo away from "kankan", and still not him
         if not typed or not name:
-            return (0, 0)
-        return (-round(sum(found(word, name) for word in typed) / len(typed) * 5),
+            return (other, 0, 0)
+        return (other, -round(sum(found(word, name) for word in typed) / len(typed) * 5),
                 -round(sum(found(word, typed) for word in name) / len(name) * 5))
+    # no picture: a credit line ("Pritam & Arijit Singh") or a lookalike ("Stan MC"), never an artist's page worth
+    # opening, unless it is the name typed. They were 153 of the first 238 shown for 40 artists (24 Dec)
+    if any(artist.image for artist in artists):
+        artists = [artist for artist in artists if artist.image or artist_key(artist.name) == whole]
     return sorted(artists, key = key)
 
 
-def to_artist(group: list[ArtistRef], score: float = 0.0) -> Artist:
-    """Build one Artist from a group: shown with the preferred source's copy."""
-    best = min(group, key = lambda ref: SOURCE_PREFERENCE[ref.source])
-    return Artist(name = best.name, image = pick_cover(group), score = score, best = best, listings = group)
+def albums_by_name(albums: list[Album], query: str, artist: str | None = None) -> list[Album]:
+    """An artist's name typed: their own albums first, then those they share. Anything else typed changes nothing.
+    "mc stan" gave eight albums by others named after him (24 Dec).
+
+    An album named exactly so is level with theirs ("starboy"), unless YouTube Music says an `artist` is meant.
+    """
+    whole, typed = artist_key(artist or query), set(normalise(artist or query).split())
+    def key(album: Album) -> int:
+        if whole in map(artist_key, album.artists) or not artist and artist_key(album.title) == whole:
+            return 0
+        return 1 if typed and any(typed <= set(normalise(name).split()) for name in album.artists) else 2
+    return sorted(albums, key = key)
+
+
+def to_artist(group: list[ArtistRef], places: list[int]) -> Artist:
+    """Build one Artist from a group: shown as the ref its own source put highest (`places`), the preferred source's when
+    they are level. JioSaavn's third result "DestroyLonely" is not the page of YouTube Music's first, Destroy Lonely."""
+    _, _, best = min(zip(places, [SOURCE_PREFERENCE[ref.source] for ref in group], group), key = lambda item: item[:2])
+    return Artist(name = best.name, image = pick_cover(group), score = sum(1 / (RRF_K + place + 1) for place in places),
+                  best = best, listings = group)

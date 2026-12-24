@@ -10,6 +10,7 @@ from yt_dlp.networking.exceptions import TransportError
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from music_backend.core.http_client import SharedClient
+from music_backend.models import ArtistRef
 from music_backend.sources import SongNotFound, SourceBlocked, SourceUnavailable, jiosaavn, ytmusic, youtube
 
 
@@ -666,11 +667,12 @@ def test_youtube_music_names_a_video_by_its_kind(row, expected):
     assert ytmusic.named(row) == expected
 
 
-def top_reply(title, subtitle, video_id=None, kind=None):
+def top_reply(title, subtitle, video_id=None, kind=None, page="ALBUM"):
     """An unfiltered YouTube Music search reply holding a top-result card, in the shape it came back on 15 Oct."""
     tap = ({"watchEndpoint": {"videoId": video_id, "watchEndpointMusicSupportedConfigs":
                               {"watchEndpointMusicConfig": {"musicVideoType": kind}}}}
-           if video_id else {"browseEndpoint": {"browseId": "UC1"}})
+           if video_id else {"browseEndpoint": {"browseId": "UC1", "browseEndpointContextSupportedConfigs":
+                                                {"browseEndpointContextMusicConfig": {"pageType": f"MUSIC_PAGE_TYPE_{page}"}}}})
     card = {"title": {"runs": [{"text": title}]}, "subtitle": {"runs": [{"text": text} for text in subtitle]}, "onTap": tap,
             "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://x/s.jpg"},
                                                                                   {"url": "https://x/b.jpg"}]}}}}
@@ -698,11 +700,18 @@ def test_ytmusic_top_result_reads_a_song_and_drops_a_videos_labels():
 
 
 @pytest.mark.parametrize("reply", [
-    top_reply("Kodak Black", ["Artist", " • ", "33.8M monthly audience"]),                        # an artist
+    top_reply("chill songs", ["Playlist", " • ", "Alex"], page="PLAYLIST"),                        # a playlist
     top_reply("Who Cares If You Exist", ["Single", " • ", "Peacock Affect", " • ", "2014"]),       # an album
     top_reply("Kesariya (Synthwave)", ["Episode", " • ", "Jul 16, 2022", " • ", "VDJ Fly"],        # a podcast episode
               "BddP6PYo2gs", "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"),
     {"contents": {}},                                                                             # no results at all
 ])
-def test_ytmusic_top_result_is_only_a_song_or_video(reply):
+def test_ytmusic_top_result_is_only_a_song_a_video_or_an_artist(reply):
     assert ytmusic.top_listing(reply) is None
+
+
+def test_ytmusic_top_result_says_an_artist_is_meant():
+    """"divine", "mustard" and "kankan" are artists to YouTube Music, "starboy" and "tadipaar" songs (24 Dec)."""
+    card = ytmusic.top_listing(top_reply("DIVINE", ["Artist", " • ", "32.4M monthly audience"], page="ARTIST"))
+    assert isinstance(card, ArtistRef) and (card.source, card.id, card.name) == ("ytmusic", "UC1", "DIVINE")
+    assert card.image == "https://x/b.jpg"
