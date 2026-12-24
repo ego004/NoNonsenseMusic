@@ -59,7 +59,7 @@ extension SelfTest {
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             let bar = CommandBarState.shared
-            let barPlaceholder = "Search, or type a command", searchPlaceholder = "Songs, artists, albums"
+            let barPlaceholder = "Search, or type a command", searchPlaceholder = "Songs, artists, albums or a mood"
 
             /// A text field in the window, the toolbar's included: the bar's, or Search's own.
             @MainActor func field(_ placeholder: String) -> NSTextField? {

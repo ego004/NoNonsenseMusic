@@ -130,6 +130,8 @@ extension SelfTest {
                     open('ranges.log', 'a').write((asked or 'none') + '\\n')
                     m = re.match(r'bytes=(\\d+)-(\\d*)', asked)
                     start = int(m.group(1)) if m else 0
+                    if self.path == '/refused.m4a' and start:
+                        self.send_response(403); self.send_header('Content-Length', '0'); self.end_headers(); return
                     end = min(int(m.group(2)) if m and m.group(2) else size - 1, size - 1)
                     self.send_response(206 if m else 200)
                     self.send_header('Content-Type', 'audio/mp4'); self.send_header('Content-Length', str(end - start + 1))
@@ -159,6 +161,15 @@ extension SelfTest {
             let listening = FileManager.default.fileExists(atPath: dir.appending(path: "ready").path)
             check("the test server listens", listening, server.isRunning ? "nothing in 30 s" : "Python stopped: is port 8798 taken?")
             if listening { report(String(format: "loader: test server up in %.0f ms", Date().timeIntervalSince(launched) * 1000)) }
+
+            // a link that gives the first piece and is refused from then on (24 Dec)
+            let refused = AudioDownload(key: "selftest:refused", link: URL(string: "http://127.0.0.1:8798/refused.m4a")!, caches: false) { _ in
+                URL(string: "http://127.0.0.1:8798/tone.m4a")
+            }
+            await refused.whole()
+            let whole = try? Data(contentsOf: dir.appending(path: "tone.m4a"))
+            check("a link refused after the first piece: a new one brings the rest", await refused.contents() == whole && whole != nil)
+            try? FileManager.default.removeItem(at: dir.appending(path: "ranges.log"))      // the checks below read the player's own
 
             let toneKey = "selftest:tone-\(UUID().uuidString)"
             let probe = AVPlayer()

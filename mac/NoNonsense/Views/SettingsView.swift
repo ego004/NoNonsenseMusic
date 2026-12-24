@@ -15,7 +15,7 @@ enum AppLook: String, CaseIterable, Identifiable {
 /// Parts of the window you can turn off (Settings › Appearance › Show), all on by default: the look as built. Views read
 /// `@AppStorage(Shown.x.key)` with `Shown.x.on`.
 enum Shown: String, CaseIterable, Identifiable {
-    case greeting, nowPlayingCard, upNextCard, jumpBackIn, homeLibrary, homeLiked, songSource, trackNumbers, jamButton, sidebarLogo
+    case greeting, nowPlayingCard, upNextCard, jumpBackIn, homeLibrary, songSource, trackNumbers, jamButton, sidebarLogo
 
     var id: String { rawValue }
     var key: String { "show." + rawValue }
@@ -28,7 +28,6 @@ enum Shown: String, CaseIterable, Identifiable {
         case .upNextCard: "Up Next beside it"
         case .jumpBackIn: "Jump Back In"
         case .homeLibrary: "Your Library"
-        case .homeLiked: "Liked Songs"
         case .songSource: "Where each song plays from"
         case .trackNumbers: "Track numbers on albums"
         case .jamButton: "Jam in the toolbar"
@@ -38,7 +37,7 @@ enum Shown: String, CaseIterable, Identifiable {
 
     /// The groups Settings shows them in.
     static let groups: [(String, [Shown])] = [
-        ("Home", [.greeting, .nowPlayingCard, .upNextCard, .jumpBackIn, .homeLibrary, .homeLiked]),
+        ("Home", [.greeting, .nowPlayingCard, .upNextCard, .jumpBackIn, .homeLibrary]),
         ("Lists", [.songSource, .trackNumbers]),
         ("Window", [.jamButton, .sidebarLogo]),
     ]
@@ -430,7 +429,6 @@ private struct PlaybackSettings: View {
     @AppStorage("versionPreference") private var version = "explicit"
     @AppStorage("preferredSource") private var preferredSource = ""        // "" = Automatic (Track.preferredSource)
     @AppStorage("autoplay") private var autoplay = true                     // also ∞ in Up Next
-    @AppStorage("autoplaySkipsRecent") private var skipsRecent = true       // Player.autoplaySkipsRecent
     @AppStorage("gapless") private var gapless = false                       // Player.gapless
     @AppStorage("crossfeed") private var crossfeed = false                   // SoundChain.crossfeeding
     @AppStorage("crossfadeSeconds") private var crossfade = 0.0              // Player.crossfade
@@ -446,12 +444,10 @@ private struct PlaybackSettings: View {
             Section {
                 Toggle("Autoplay", isOn: $autoplay)
                     .onChange(of: autoplay) { _, on in if on { player.upNextChanged() } }
-                Toggle("Skip songs I played or skipped lately", isOn: $skipsRecent)
-                    .disabled(!autoplay)
             } header: {
                 Text("Autoplay")
             } footer: {
-                Text("When Up Next runs low, songs like the last one are added. They leave out your last 50 songs unless you switch that off.")
+                Text("When Up Next runs low, more by the artist you put on and artists like them, mostly new to you.")
                     .foregroundStyle(.secondary)
             }
             Section {
@@ -625,7 +621,7 @@ private struct LyricsSettings: View {
                     ForEach(LyricsTranslations.choices, id: \.id) { Text($0.name).tag($0.id) }
                 }
             } footer: {
-                Text("For Translate in Lyrics. This Mac translates them (macOS asks to download a language the first time); what it can't goes to Google. The line under the translation says which.")
+                Text("For Translate in Lyrics. Google translates them; only their text is sent.")
                     .foregroundStyle(.secondary)
             }
             Section {

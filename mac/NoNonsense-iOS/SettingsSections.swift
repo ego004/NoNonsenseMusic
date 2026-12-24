@@ -25,7 +25,7 @@ struct LyricsSection: View {
                 ForEach(LyricsTranslations.choices, id: \.id) { Text($0.name).tag($0.id) }
             }
         } footer: {
-            Text("For Translate in Lyrics. This \(UIDevice.current.model) translates them (iOS asks to download a language the first time); what it can't goes to Google. The line under the translation says which.")
+            Text("For Translate in Lyrics. Google translates them; only their text is sent.")
         }
         Section {
             Toggle(isOn: $genius) {

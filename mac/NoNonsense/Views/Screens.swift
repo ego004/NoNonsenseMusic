@@ -237,8 +237,6 @@ struct SearchView: View {
     @Environment(Player.self) private var player
     @Environment(LibraryStore.self) private var library
     @Environment(DownloadStore.self) private var downloads
-    /// Searches that led to a song you played, newest first (RecentSearches): the idle screen offers them again.
-    @AppStorage("recentSearches") private var recentRaw = ""
     @State private var query: String
     @State private var results: [Track] = []
     /// How many of `results`, from the first, are your own (#26): the server marks them in_library; with no server,
@@ -246,6 +244,8 @@ struct SearchView: View {
     @State private var yours = 0
     @State private var artists: [SearchArtist] = []
     @State private var albums: [AlbumRef] = []
+    /// The words name no artist or song: a mix is offered for them.
+    @State private var mix = false
     @State private var filter = SearchFilter.all
     @State private var sources: [SourceInfo] = []
     @State private var isLoading = false
@@ -339,13 +339,7 @@ struct SearchView: View {
 
             Group {
                 if isIdle {
-                    ScrollView {
-                        RecentSearchChips(raw: $recentRaw) { query = $0 }   // until you type: what you searched before
-                            .padding(.horizontal, 32)
-                            .padding(.top, 36)
-                            .padding(.bottom, 24)
-                    }
-                    .transition(.opacity)
+                    RecentSearches().transition(.opacity)          // until you type: the songs you searched for before
                 } else {
                     // a List, not a LazyVStack in a ScrollView: that redrew the whole window on every step of a scroll
                     // (Liked Songs: 114 late frames in 14 s against 8 as a List, 8 Oct; SongListView)
@@ -356,6 +350,8 @@ struct SearchView: View {
                     } else {
                     List {
                         ForEach(yourLines) { row($0) }
+                        // it comes with the answer, so below what is already there: above, it pushed those songs down
+                        if mix { MixRow(words: query.trimmingCharacters(in: .whitespaces)).browseRow(top: 6, bottom: 6, inset: 24) }
                         if !artists.isEmpty {
                             ArtistShelf(artists: artists) { filter = .artists }
                                 .browseRow(top: 6, bottom: 8, inset: 24).selfTestFrame("search.artists")
@@ -367,6 +363,7 @@ struct SearchView: View {
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
+                    .environment(\.fromSearch, true)
                     }
                 }
             }
@@ -394,16 +391,11 @@ struct SearchView: View {
             if let text = note.object as? String { query = text }
         }
         .onReceive(NotificationCenter.default.publisher(for: .selfTestPlayFirstResult)) { _ in
-            if let first = results.first { player.play([first]) }
+            if let first = results.first { player.play([first]); library.chosen(first, fromSearch: true) }
         }
         #endif
         .onChange(of: query) { _, new in schedule(new, delay: .milliseconds(250)) }
         .onChange(of: filter) { schedule(query, delay: .zero) }
-        // a search counts as "recent" once it led to music: a song from these results started playing
-        .onChange(of: player.current?.id) { _, id in
-            guard let id, !isIdle, results.contains(where: { $0.id == id }) else { return }
-            recentRaw = RecentSearches.adding(query, to: recentRaw)
-        }
         .onAppear {
             fieldFocused = true
             if !isIdle, task == nil { schedule(query, delay: .zero) }   // opened with words (All results): searched at once
@@ -419,7 +411,7 @@ struct SearchView: View {
     private func schedule(_ text: String, delay: Duration) {
         task?.cancel()
         let q = text.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { results = []; yours = 0; artists = []; albums = []; sources = []; failed = false; isLoading = false; Prefetcher.shared.searchChanged([]); return }
+        guard !q.isEmpty else { results = []; yours = 0; artists = []; albums = []; mix = false; sources = []; failed = false; isLoading = false; Prefetcher.shared.searchChanged([]); return }
         // loading from the first keystroke, not after the 350 ms pause: "No Results" flashed in that gap (16 of 72
         // samples while typing "arijit", 6 Oct). Only the newest search turns it off: a cancelled one used to, as it died.
         isLoading = true
@@ -442,6 +434,7 @@ struct SearchView: View {
                     artists = Array((response.artists ?? []).prefix(filter == .all ? 8 : 60))
                     albums = Array((response.albums ?? []).prefix(filter == .all ? 12 : 60).map(\.best))
                     sources = response.sources
+                    mix = response.mix ?? true
                 }
                 Prefetcher.shared.searchChanged(results.prefix(5).map(\.best))   // the top results (as many as Settings › Footprint says) start at once
                 failed = false
@@ -452,7 +445,7 @@ struct SearchView: View {
                 withAnimation(.easeOut(duration: 0.2)) {
                     results = filter == .all || filter == .songs ? Matching.songs(matching: q, in: library.held(downloads)) : []
                     yours = results.count
-                    artists = []; albums = []; sources = []
+                    artists = []; albums = []; sources = []; mix = false
                 }
                 failed = true
             }
@@ -624,7 +617,7 @@ struct SearchBar: View {
             Image(systemName: "magnifyingglass")
                 .font(.title3)
                 .foregroundStyle(.secondary)
-            TextField("Songs, artists, albums", text: $text)
+            TextField("Songs, artists, albums or a mood", text: $text)
                 .textFieldStyle(.plain)
                 .textStyle(.title3)
                 .focused(focused)
@@ -644,89 +637,44 @@ struct SearchBar: View {
     }
 }
 
-
-/// The searches that led to a song you played, newest first, at most 12, stored on this Mac only
-/// (UserDefaults "recentSearches", one per line). The same words in other capitals count as one search.
-enum RecentSearches {
-    static func list(_ raw: String) -> [String] { raw.split(separator: "\n").map(String.init) }
-
-    static func adding(_ query: String, to raw: String) -> String {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return raw }
-        let rest = list(raw).filter { $0.caseInsensitiveCompare(q) != .orderedSame }
-        return ([q] + rest).prefix(12).joined(separator: "\n")
-    }
-
-    static func removing(_ query: String, from raw: String) -> String {
-        list(raw).filter { $0 != query }.joined(separator: "\n")
-    }
-}
-
-/// The idle Search screen: your recent searches as glass chips that wrap onto new lines. Click one to search it
-/// again; ✕ (on hover) or right-click removes one; Clear removes all. A hint when there are none yet.
-struct RecentSearchChips: View {
-    @Binding var raw: String
-    let search: (String) -> Void
+/// Search with nothing typed: the songs you searched for, the last first. One plays as from the results, × forgets it,
+/// Clear forgets all.
+private struct RecentSearches: View {
+    @Environment(LibraryStore.self) private var library
 
     var body: some View {
-        let recent = RecentSearches.list(raw)
-        VStack(alignment: .leading, spacing: 14) {
-            if recent.isEmpty {
-                Text("Search for a song, an artist or an album. Recent searches appear here.")
-                    .textStyle(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-            } else {
+        let songs = library.searched
+        List {
+            if !songs.isEmpty {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Recent searches").textStyle(.title3, weight: .semibold)
+                    Text("Recent Searches").textStyle(.title3, weight: .bold)
                     Spacer()
-                    Button("Clear") { withAnimation(.snappy) { raw = "" } }
+                    Button("Clear") { Task { await library.forgetSearched() } }
                         .buttonStyle(.quiet)
                         .foregroundStyle(.secondary)
                 }
-                CompatGlassGroup(spacing: 8) {
-                    FlowLayout(spacing: 8) {
-                        ForEach(recent, id: \.self) { query in
-                            RecentChip(query: query) { search(query) } remove: {
-                                withAnimation(.snappy) { raw = RecentSearches.removing(query, from: raw) }
-                            }
-                        }
-                    }
+                .browseRow(top: 6, bottom: 2, inset: 24)
+                .selfTestFrame("search.recent")
+            }
+            ForEach(songs) { track in
+                HStack(spacing: 4) {
+                    SongRow(track: track, queue: [track], index: 0, removeLabel: "Remove from Recent Searches") { forget(track) }
+                    Button { forget(track) } label: { Image(systemName: "xmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+                        .buttonStyle(.quiet)
+                        .help("Remove from Recent Searches")
+                        .accessibilityLabel("Remove \(track.title)")
                 }
+                .browseRow(top: 1, bottom: 1, inset: 16)
             }
         }
-        .frame(maxWidth: 720, alignment: .leading)
-        .frame(maxWidth: .infinity)
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        #if DEBUG
+        .onChange(of: songs.map(\.title), initial: true) { _, now in SelfTest.searchedShown = now }
+        #endif
     }
-}
 
-private struct RecentChip: View {
-    let query: String
-    let search: () -> Void
-    let remove: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "clock.arrow.circlepath").font(.caption).foregroundStyle(.secondary)
-            Text(query).textStyle(.callout).lineLimit(1)
-            if hovering {
-                Button(action: remove) { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
-                    .buttonStyle(.quiet)
-                    .help("Remove")
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 7)
-        .contentShape(.capsule)
-        .compatGlass(in: .capsule, interactive: true)
-        .onTapGesture(perform: search)
-        .onHover { hovering = $0 }                         // instant: a fade per hover redrew the window ~15 times
-        .contextMenu { Button("Remove", action: remove) }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Search \(query)")
-    }
+    private func forget(_ track: Track) { Task { await library.forgetSearched(track) } }
 }
 
 /// Lays its views out left to right, starting a new line when one does not fit (like words in a paragraph).

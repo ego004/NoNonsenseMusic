@@ -1,5 +1,4 @@
 import SwiftUI
-import Translation
 
 /// The song's lyrics in place of its cover. Timed: the line being sung bright and large, the rest dim, kept in view as
 /// it moves; a tap on a line goes there. Plain: just the text. Asked for when first shown. Translate (labelled, like
@@ -22,27 +21,25 @@ struct LyricsPanel: View {
         let key = LyricsTranslations.Key(song: track.id, target: target)
         let store = LyricsTranslations.shared
         let found: Lyrics? = if case .found(let lyrics) = state, !lyrics.lines.isEmpty { lyrics } else { nil }
-        // any lyrics can be translated; with it on, the language menu says "Already in English" when there is nothing
-        // to translate into it, so another language is one pick away
-        let already = found.map { store.isAlready(key, lines: $0.lines) } ?? false
-        let translated = translating && !already && found != nil
         let byLine = found.flatMap { notes?.byLine($0.lines) } ?? [:]
 
         VStack(alignment: .leading, spacing: 4) {
-            header(canTranslate: found != nil, already: found != nil && already && translating, notes: notes)
-            caption(state, credit: translated ? store.credits[key] : nil)
-            Group {
-                if translated, let found {
-                    // one view per song and language: another language chosen translates the song again
-                    TranslationLoader(songID: track.id, found: found,
-                                      language: store.language(of: track.id, lines: found.lines), target: target) { lines in
-                        lyricsBody(found, byLine: byLine, translations: lines)
-                    }
-                    .id(key)
-                } else {
-                    content(state, byLine: byLine)
+            // with Translate on, the language menu says "Already in English" when there is nothing to translate into it, so
+            // another language is one pick away
+            header(canTranslate: found != nil, already: store.alreadyIn.contains(key), notes: notes)
+            if translating, let found, store.failed.contains(key) {
+                HStack(spacing: 10) {
+                    Text("Couldn't translate these lyrics").font(.caption).opacity(0.6)
+                    Button("Try Again") { store.retry(key, for: track, found.lines) }.font(.caption.weight(.semibold))
                 }
+            } else {
+                caption(state)
             }
+            // the lyrics stay while their translation is on its way, and it comes in under each line
+            content(state, byLine: byLine, translations: translating ? store.lines[key] : nil)
+        }
+        .onChange(of: translating && found != nil ? key : nil, initial: true) { _, wanted in
+            if let wanted, let found { store.ask(wanted, for: track, found.lines) }
         }
         .foregroundStyle(.white)
         .task(id: track.id) { if lyrics.state(for: track) == nil { lyrics.fetch(track) } }
@@ -83,11 +80,9 @@ struct LyricsPanel: View {
         .frame(minHeight: 30)
     }
 
-    /// Who translated them ("Translated on this iPhone"); else where the lyrics are from.
-    @ViewBuilder private func caption(_ state: LyricsStore.State?, credit: String?) -> some View {
-        if let credit {
-            Text(credit).font(.caption).opacity(0.6).lineLimit(1)
-        } else if case .found(let found) = state, let source = found.sourceName {
+    /// Where the lyrics are from.
+    @ViewBuilder private func caption(_ state: LyricsStore.State?) -> some View {
+        if case .found(let found) = state, let source = found.sourceName {
             Text(found.synced ? "from \(source)" : "from \(source), not synced").font(.caption).opacity(0.6).lineLimit(1)
         }
     }
@@ -101,12 +96,12 @@ struct LyricsPanel: View {
 
     // MARK: body
 
-    @ViewBuilder private func content(_ state: LyricsStore.State?, byLine: [Int: GeniusNote]) -> some View {
+    @ViewBuilder private func content(_ state: LyricsStore.State?, byLine: [Int: GeniusNote], translations: [String]?) -> some View {
         switch state {
         case .found(let found) where found.lines.isEmpty:
             message("Couldn't find lyrics")
         case .found(let found):
-            lyricsBody(found, byLine: byLine, translations: nil)
+            lyricsBody(found, byLine: byLine, translations: translations)
         case .unreachable:
             VStack(spacing: 10) {
                 message("Couldn't reach the server")
@@ -332,97 +327,5 @@ private struct GeniusCredit: View {
         } else {
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
-    }
-}
-
-// MARK: - translating
-
-/// Asks for the translation the first time it shows for a song in a language: straight from the installed language pack
-/// when there is one (iOS 26), otherwise through the system's prompt to download the language; what Apple's framework
-/// does not translate (Punjabi, Hinglish) goes to Google. Shows `content` with the lines once they are in. One view per
-/// song and language (its configuration is per pair). The same flow as the Mac's TranslatedLyricsView.
-private struct TranslationLoader<Content: View>: View {
-    let songID: String
-    let found: Lyrics
-    /// The lyrics' language (nil: this device is unsure, and Google is asked), and the one to translate them into.
-    let language: Locale.Language?
-    let target: Locale.Language
-    @ViewBuilder let content: ([String]) -> Content
-    @State private var configuration: TranslationSession.Configuration?
-    private var store: LyricsTranslations { .shared }
-    private var key: LyricsTranslations.Key { .init(song: songID, target: target) }
-    private var lyrics: [LyricLine] { found.lines }
-    private var texts: [(Int, String)] { lyrics.enumerated().compactMap { i, line in line.text.isEmpty ? nil : (i, line.text) } }
-
-    var body: some View {
-        Group {
-            if let translated = store.lines[key] {
-                content(translated)
-            } else if store.failed.contains(key) {
-                VStack(spacing: 10) {
-                    Image(systemName: "character.bubble").font(.system(size: 34)).opacity(0.7)
-                    Text("Couldn't translate these lyrics").font(.callout).opacity(0.7)
-                    Button("Try Again") { store.retry(key) }.buttonStyle(.bordered).tint(.white)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                VStack(spacing: 10) {
-                    ProgressView().tint(.white)
-                    Text("Translating…").font(.callout).opacity(0.7)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .task(id: key) { await translate() }
-            }
-        }
-        // only when the language still has to be downloaded: the system shows its prompt, then hands over a session
-        .translationTask(configuration) { session in
-            await finish(try? await LyricsTranslations.batch(texts, in: SessionBox(session: session)), credit: Self.onDevice)
-        }
-    }
-
-    private static var onDevice: String { "Translated on this \(UIDevice.current.model)" }
-
-    private func translate() async {
-        // the uploader's own translation, when it is in the chosen language: nothing to compute
-        if let provided = LyricsTranslations.provided(lyrics, in: target) {
-            store.store(provided, for: key, credit: "Translation from the lyrics")
-            return
-        }
-        // Hinglish, which Apple's framework does not write; or this device unsure of the lyrics' language (Hindi in
-        // English letters): Google tells it, and translates
-        guard let language, !OnlineTranslation.isHinglish(target) else { await online(); return }
-        switch await LanguageAvailability().status(from: language, to: target) {
-        case .installed:
-            if #available(iOS 26, *) {
-                let session = TranslationSession(installedSource: language, target: target)
-                await finish(try? await LyricsTranslations.batch(texts, in: SessionBox(session: session)), credit: Self.onDevice)
-            } else {
-                // as on macOS 15, where an installed language is reachable only through .translationTask (which hung
-                // inside Now Playing there): the online translation instead, credited
-                await online()
-            }
-        case .supported:
-            configuration = TranslationSession.Configuration(source: language, target: target)
-        default:
-            await online()
-        }
-    }
-
-    /// Google's translation, which also says what the lyrics were written in: already the language asked for, there is
-    /// nothing to translate, and the panel says so.
-    private func online() async {
-        let answer = try? await OnlineTranslation.translate(texts, to: target)
-        if let source = answer?.source, OnlineTranslation.alreadyIn(source, texts.map(\.1), target: target) {
-            store.markAlready(key)
-            return
-        }
-        await finish(answer?.lines, credit: "Translated by Google")
-    }
-
-    private func finish(_ answers: [(Int, String)]?, credit: String) async {
-        guard let answers, !answers.isEmpty else { store.fail(key); return }
-        var translated = Array(repeating: "", count: lyrics.count)
-        for (i, text) in answers where translated.indices.contains(i) { translated[i] = text }
-        store.store(translated, for: key, credit: credit)
     }
 }

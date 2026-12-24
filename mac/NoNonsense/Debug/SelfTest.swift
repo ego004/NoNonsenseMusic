@@ -138,6 +138,8 @@ enum SelfTest {
     /// Where the bar's ⏮ ▶ ⏭ are, in window points (PlayerBar sets it): the playback test checks they sit at the bar's centre.
     static var controlsFrame: CGRect = .zero
     /// What SearchView draws right now (it sets these): the search check samples them.
+    /// Recent Searches as Search shows them with nothing typed.
+    static var searchedShown: [String] = []
     static var noResultsShowing = false
     /// How many of each card appeared on screen (debug builds count them in .onAppear): the Home check reports it.
     static var appeared: [String: Int] = [:]
@@ -307,14 +309,6 @@ enum SelfTest {
     /// showed and whether results arrived. One real search goes out: the debounce cancels the partial ones.
     static func runSearchCheckIfAsked(player: Player) {
         guard let query = ProcessInfo.processInfo.environment["NN_SELFTEST_SEARCH"] else { return }
-        // the rules of recent searches, on their own
-        var raw = RecentSearches.adding("Arijit", to: "")
-        raw = RecentSearches.adding("tum hi ho", to: raw)
-        raw = RecentSearches.adding("ARIJIT", to: raw)
-        report("search \(RecentSearches.list(raw) == ["ARIJIT", "tum hi ho"] ? "PASS" : "FAIL") recent searches: newest first, other capitals count once (got \(RecentSearches.list(raw)))")
-        for n in 0..<20 { raw = RecentSearches.adding("q\(n)", to: raw) }
-        report("search \(RecentSearches.list(raw).count == 12 && RecentSearches.list(raw).first == "q19" ? "PASS" : "FAIL") recent searches: at most 12")
-        report("search \(!RecentSearches.list(RecentSearches.removing("q19", from: raw)).contains("q19") ? "PASS" : "FAIL") recent searches: remove one")
         Task {
             for _ in 0..<60 where !(await API.health()) { try? await Task.sleep(for: .milliseconds(500)) }
             NotificationCenter.default.post(name: .selfTestOpen, object: Destination.section(.search))   // the app opens on Home
@@ -322,7 +316,7 @@ enum SelfTest {
             guard let window = NSApp.windows.first(where: { $0.isVisible && $0.styleMask.contains(.titled) }),
                   let root = window.contentView?.superview,
                   let field = descendants(of: root).compactMap({ $0 as? NSTextField })
-                      .first(where: { $0.placeholderString == "Songs, artists, albums" })
+                      .first(where: { $0.placeholderString == "Songs, artists, albums or a mood" })
             else { report("search: no search field"); NSApp.terminate(nil); return }
 
             var samples = 0, noResults = 0, firstSeen: String?
@@ -341,17 +335,17 @@ enum SelfTest {
             for i in 0..<60 { try? await Task.sleep(for: .milliseconds(50)); sample(String(format: "%.2f s after the last letter", Double(i + 1) * 0.05)) }
             let rows = searchResultCount
             report("search: \"No Results\" showed in \(noResults) of \(samples) samples\(firstSeen.map { ", first \($0)" } ?? ""); result rows at the end: \(rows)")
-            // play the first result (muted): the search should now be a recent search. Yours are put back after.
-            let savedRecent = UserDefaults.standard.object(forKey: "recentSearches")
-            UserDefaults.standard.removeObject(forKey: "recentSearches")
+            // play the first result (muted): it should now be the first of Recent Searches
             if await onOwnTestServer() {
                 if !player.isMuted { player.toggleMute() }
                 NotificationCenter.default.post(name: .selfTestPlayFirstResult, object: nil)   // as a double-click on the first row
                 try? await Task.sleep(for: .seconds(1))
-                let recent = RecentSearches.list(UserDefaults.standard.string(forKey: "recentSearches") ?? "")
-                report("search \(recent == [query] ? "PASS" : "FAIL") playing a result makes the search recent (got \(recent))")
+                field.stringValue = ""
+                (field.delegate as? NSTextFieldDelegate)?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+                try? await Task.sleep(for: .seconds(1))
+                let played = player.current?.title
+                report("search \(played != nil && searchedShown.first == played ? "PASS" : "FAIL") a result played is the first of Recent Searches (got \(searchedShown.prefix(3)), played \(played ?? "-"))")
             }
-            if let savedRecent { UserDefaults.standard.set(savedRecent, forKey: "recentSearches") } else { UserDefaults.standard.removeObject(forKey: "recentSearches") }
             NSApp.terminate(nil)
         }
     }
@@ -610,9 +604,6 @@ enum SelfTest {
                 HStack(alignment: .top, spacing: 20) {
                     ForEach(Array(library.recent.prefix(3)), id: \.id) { CoverTile(track: $0) {} }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(library.liked.prefix(3)), id: \.id) { CompactSongTile(track: $0, width: 300) {} }
-                }
             }
             .padding(28)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -670,8 +661,8 @@ enum SelfTest {
     static func runSizesCheckIfAsked() {
         guard ProcessInfo.processInfo.environment["NN_SELFTEST_SIZES"] != nil else { return }
         func width(_ view: some View) -> CGFloat { ImageRenderer(content: view.fixedSize()).nsImage?.size.width ?? -1 }
-        let mac = width(Text("Songs, artists, albums").font(.body))
-        let scaled = [0.85, 1.0, 1.3].map { s in width(Text("Songs, artists, albums").textStyle(.body).environment(\.textScale, s)) }
+        let mac = width(Text("Songs, artists, albums or a mood").font(.body))
+        let scaled = [0.85, 1.0, 1.3].map { s in width(Text("Songs, artists, albums or a mood").textStyle(.body).environment(\.textScale, s)) }
         report("sizes: .font(.body) \(Int(mac)) pt; textStyle(.body) at 0.85 / 1 / 1.3: \(scaled.map { String(Int($0)) }.joined(separator: " / ")) pt")
         report("sizes \(abs(scaled[1] - mac) < 1 ? "PASS" : "FAIL") scale 1 looks exactly as before")
         report("sizes \(scaled[0] < scaled[1] && scaled[1] < scaled[2] ? "PASS" : "FAIL") smaller and larger really change the size")
@@ -730,7 +721,7 @@ enum SelfTest {
             try? await Task.sleep(for: .seconds(1))
             guard let window = NSApp.windows.first(where: { $0.isVisible && $0.styleMask.contains(.titled) }),
                   let field = descendants(of: window.contentView!.superview!).compactMap({ $0 as? NSTextField })
-                      .first(where: { $0.placeholderString == "Songs, artists, albums" }) else { report("prefetch: no search field"); NSApp.terminate(nil); return }
+                      .first(where: { $0.placeholderString == "Songs, artists, albums or a mood" }) else { report("prefetch: no search field"); NSApp.terminate(nil); return }
             field.stringValue = parts[1]
             (field.delegate as? NSTextFieldDelegate)?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
             for _ in 0..<40 where searchTop == nil { try? await Task.sleep(for: .milliseconds(250)) }
@@ -1181,7 +1172,7 @@ enum SelfTest {
             }, {
                 // "arijit singh" at 150 ms a letter (one search fires, after the 350 ms pause), its results, then cleared
                 guard let root = window?.contentView?.superview,
-                      let field = descendants(of: root).compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString == "Songs, artists, albums" })
+                      let field = descendants(of: root).compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString == "Songs, artists, albums or a mood" })
                 else { try? await Task.sleep(for: .seconds(1)); return }
                 for text in (1...12).map({ String("arijit singh".prefix($0)) }) + ["", ""] {
                     field.stringValue = text

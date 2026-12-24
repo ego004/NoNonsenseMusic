@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Songs' audio kept on this Mac (8 Oct, TICKETS 0b): a song played before starts from its file, with no link lookup
 /// and no network. Measured 8 Oct: a cold YouTube click took 0.73–0.93 s to sound (the link, a new connection to
@@ -95,7 +96,10 @@ actor AudioCache {
 /// arrive (BoundedRangeLoader); a seek far past what has arrived is fetched on its own. Complete, it goes to the cache.
 actor AudioDownload {
     nonisolated let key: String
-    nonisolated let link: URL
+    /// Where it is fetched from, which a refused link changes, and whether the fetch was given up on.
+    nonisolated private let source: Mutex<(link: URL, failed: Bool)>
+    nonisolated var link: URL { source.withLock { $0.link } }
+    nonisolated var hasFailed: Bool { source.withLock { $0.failed } }
     /// False for a download to Downloads: the file goes there, not into the cache too (one copy on disk).
     nonisolated let caches: Bool
     private var data = Data()
@@ -105,15 +109,17 @@ actor AudioDownload {
     private var file: FileHandle?
     private var length: Int?
     private var finished = false
-    private var failure: Error?
+    private var failure: Error? { didSet { source.withLock { $0.failed = failure != nil } } }
     private var task: Task<Void, Never>?
     private var waiting: [CheckedContinuation<Void, Never>] = []
     private static let session = URLSession(configuration: .ephemeral)
+    private let renew: @Sendable (String) async -> URL?
 
-    init(key: String, link: URL, caches: Bool = true) {
+    init(key: String, link: URL, caches: Bool = true, renew: @escaping @Sendable (String) async -> URL? = AudioDownload.newLink) {
         self.key = key
-        self.link = link
+        source = Mutex((link, false))
         self.caches = caches
+        self.renew = renew
         // YouTube's links say the length (`clen`): the player is answered without a request
         length = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?
             .first { $0.name == "clen" }?.value.flatMap(Int.init)
@@ -137,7 +143,12 @@ actor AudioDownload {
         guard finished, failure == nil, let length, data.count >= length else { return nil }
         return data
     }
-    var hasFailed: Bool { failure != nil }
+
+    /// A new link for a YouTube song. The source's addresses for the others never change.
+    private static func newLink(for key: String) async -> URL? {
+        guard let colon = key.firstIndex(of: ":"), Listing.isYouTube(String(key[..<colon])) else { return nil }
+        return try? await YouTubeLookup.shared.audioURL(videoID: String(key[key.index(after: colon)...]), fresh: true)
+    }
 
     /// Returns once the whole song is in, or the fetch has stopped (failed or cancelled).
     func whole() async {
@@ -175,9 +186,13 @@ actor AudioDownload {
         }
     }
 
+    /// The waits between tries at the next piece once some of the song is in: 30 s in all, as the player waits for a song
+    /// that has not started (Player.networkWaits). It was given up on after 1.2 s, so a short tunnel ended the song.
+    private static let waits = [400, 1000, 2000, 4000, 8000, 15000]
+
     private func run() async {
         var size = BoundedRangeLoader.firstRange
-        var retries = 0
+        var retries = 0, renewed = false
         // the whole song's room at once, when its length is known: grown 1 MB at a time, the buffer was copied as it
         // doubled and could end up to twice the song
         if let length { data.reserveCapacity(length) }
@@ -186,19 +201,30 @@ actor AudioDownload {
             if let length, from >= length { break }
             do {
                 let piece = try await Self.fetch(link, from: from, to: from + size - 1)
-                if length == nil, let total = piece.total {
+                if let total = piece.total, total != length {
+                    guard length == nil || from == 0 else { throw URLError(.cannotDecodeContentData) }    // a new link to another file
                     length = total
                     data.reserveCapacity(total)
                 }
                 if piece.data.isEmpty { break }
                 data.append(piece.data)
                 retries = 0
+                renewed = false
                 wake()
             } catch {
-                // a dropped connection mid-song: the same range again, twice, before the song counts as failed
-                retries += 1
-                if retries <= 2, !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(400 * retries))
+                if Task.isCancelled { break }
+                // the link is refused, not the song: YouTube withdraws one now and then (24 Dec: the first piece came, 403
+                // for the rest), and each is tied to the network it was asked from. A new one carries on from here
+                let refused = (error as? URLError)?.code == .badServerResponse
+                if refused, !renewed, let fresh = await renew(key) {
+                    renewed = true
+                    source.withLock { $0.link = fresh }
+                    continue
+                }
+                // a dropped connection: the same piece again. At the start, or refused, only twice: another copy may answer
+                if retries < (from == 0 || refused ? 2 : Self.waits.count) {
+                    try? await Task.sleep(for: .milliseconds(Self.waits[retries]))
+                    retries += 1
                     continue
                 }
                 failure = error
@@ -248,7 +274,7 @@ actor AudioDownloads {
         // retry at once, with the same link (JioSaavn's never change)
         if let i = recent.firstIndex(where: { $0.key == key && $0.link == link }) {
             let known = recent.remove(at: i)
-            if await !known.hasFailed {
+            if !known.hasFailed {
                 recent.append(known)
                 return known
             }
@@ -266,8 +292,11 @@ actor AudioDownloads {
     func play(_ key: String) { playing = key }
 
     /// Returns when this song's fetch is done, at once when none is running (it played from a file, or never streamed).
-    func finished(_ key: String) async {
-        guard let running = recent.last(where: { $0.key == key }) else { return }
+    /// False when it was given up on.
+    @discardableResult
+    func finished(_ key: String) async -> Bool {
+        guard let running = recent.last(where: { $0.key == key }) else { return true }
         await running.whole()
+        return !running.hasFailed
     }
 }

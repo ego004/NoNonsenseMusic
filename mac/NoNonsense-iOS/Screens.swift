@@ -2,7 +2,8 @@ import SwiftUI
 
 // MARK: - Home
 
-/// What you were playing (when nothing plays), what you played lately as covers, and your playlists as a grid.
+/// One row that plays in one tap (StartPills), then covers: the songs you lately liked or searched for, songs by artists new
+/// to you, liked songs you have not heard for a month; and your playlists as a grid. As in the other apps (24 Dec).
 struct HomeScreen: View {
     @Environment(LibraryStore.self) private var library
     @Environment(Player.self) private var player
@@ -12,19 +13,14 @@ struct HomeScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                if player.current == nil, let last = library.recent.first {
-                    ResumeCard(track: last) { player.play(Array(library.recent.prefix(20)), startAt: 0) }
+                if StartPills.any(library) {
+                    ScrollView(.horizontal, showsIndicators: false) { StartPills().padding(.horizontal) }
                 }
-                if !library.recent.isEmpty {
-                    Shelf(title: "Recently played") {
-                        ForEach(Array(library.recent.prefix(20).enumerated()), id: \.offset) { i, track in
-                            CoverTile(url: track.image, title: track.title, subtitle: track.artistLine, size: tile) {
-                                player.play(Array(library.recent.prefix(20)), startAt: i)
-                            }
-                            .songMenu(track)
-                        }
-                    }
-                }
+                // a song plays alone, and Autoplay goes on from it; New to You plays on through the shelf
+                let back = library.back.isEmpty ? Array(library.recent.prefix(20)) : library.back
+                songs("Jump Back In", back) { player.play([back[$0]]) }
+                songs("New to You", library.new) { player.play(library.new, startAt: $0) }
+                songs("It’s Been a While", library.missed) { player.play([library.missed[$0]]) }
                 if !library.playlists.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Playlists").font(.title3.weight(.bold)).padding(.horizontal)
@@ -60,37 +56,18 @@ struct HomeScreen: View {
                     .accessibilityLabel("Settings")
             }
         }
-        .refreshable { if await Connectivity.shared.checkServer() { await library.refresh(); await library.refreshPlaylists() } }
+        .refreshable { if await Connectivity.shared.checkServer() { await library.refresh() } }
     }
-}
 
-/// The last song you played, large, to pick up where you left off.
-private struct ResumeCard: View {
-    let track: Track
-    let play: () -> Void
-
-    var body: some View {
-        Button(action: play) {
-            HStack(spacing: 14) {
-                Cover(url: track.image, size: 76)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Resume").font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
-                    Text(track.title).font(.headline).lineLimit(1)
-                    Text(track.artistLine).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+    @ViewBuilder private func songs(_ title: String, _ tracks: [Track], play: @escaping (Int) -> Void) -> some View {
+        if !tracks.isEmpty {
+            Shelf(title: title) {
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { i, track in
+                    CoverTile(url: track.image, title: track.title, subtitle: track.artistLine, size: tile) { play(i) }
+                        .songMenu(track)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "play.fill").font(.title2)
-                    .frame(width: 52, height: 52)
-                    .compatGlass(in: Circle(), interactive: true)
             }
-            .padding(12)
-            .compatGlass(in: RoundedRectangle(cornerRadius: 22))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .frame(maxWidth: 640, alignment: .leading)       // an iPad: the play button stays by its title, not 1,000 pt away
-        .padding(.horizontal)
-        .accessibilityLabel("Resume \(track.title), \(track.artistLine)")
     }
 }
 
@@ -150,7 +127,7 @@ private struct PlaylistTile: View {
 
 // MARK: - Search
 
-/// Your recent searches until you type; then, a moment after you stop: the top result, artists, albums and songs.
+/// The songs you searched for until you type; then, a moment after you stop: the top result, artists, albums and songs.
 /// A song plays on its own, then Autoplay (as on the Mac).
 struct SearchScreen: View {
     @Environment(Player.self) private var player
@@ -165,32 +142,37 @@ struct SearchScreen: View {
     @State private var searching = false
     @State private var problem: String?
     @FocusState private var typing: Bool
-    @AppStorage("recentSearches") private var recentText = ""
-
-    private var recent: [String] { recentText.split(separator: "\n").map(String.init) }
 
     var body: some View {
         List {
             if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                if !recent.isEmpty {
-                    Section("Recent") {
-                        ForEach(recent, id: \.self) { text in
-                            Button { query = text } label: {
-                                Label(text, systemImage: "clock.arrow.circlepath").foregroundStyle(.primary)
+                if !library.searched.isEmpty {
+                    Section {
+                        ForEach(library.searched) { track in
+                            HStack(spacing: 4) {
+                                TrackRow(track: track, remove: { forget(track) }) { player.play([track], source: "search") }
+                                Button { forget(track) } label: {
+                                    Image(systemName: "xmark").font(.footnote.weight(.semibold)).foregroundStyle(Color(.secondaryLabel))
+                                        .frame(width: 36, height: 44).contentShape(.rect)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Remove \(track.title)")
                             }
                         }
-                        .onDelete { offsets in
-                            var all = recent
-                            all.remove(atOffsets: offsets)
-                            recentText = all.joined(separator: "\n")
+                    } header: {
+                        HStack {
+                            Text("Recent Searches")
+                            Spacer()
+                            Button("Clear") { Task { await library.forgetSearched() } }.font(.subheadline)
                         }
                     }
+                    .environment(\.fromSearch, false)
                 }
             } else {
                 if let problem { Text(problem).foregroundStyle(.secondary) }
                 if let top = songs.first {
                     Section {
-                        TopResult(track: top) { remember(); player.play([top], source: "search") }
+                        TopResult(track: top) { play(top) }
                             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                     }
                 }
@@ -199,10 +181,12 @@ struct SearchScreen: View {
                 if ownRows > 1 {
                     Section("In Your Library") {
                         ForEach(songs[1..<ownRows]) { track in
-                            TrackRow(track: track) { remember(); player.play([track], source: "search") }
+                            TrackRow(track: track) { play(track) }
                         }
                     }
                 }
+                // it comes with the answer, so below what is already there
+                if let found, found.mix ?? true { Section { MixRow(words: query.trimmingCharacters(in: .whitespaces)) } }
                 if let artists = found?.artists, !artists.isEmpty {
                     Section("Artists") {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -210,7 +194,6 @@ struct SearchScreen: View {
                                 ForEach(artists, id: \.best) { artist in
                                     NavigationLink(value: artist.best) { ArtistBubble(name: artist.name, image: artist.image) }
                                         .buttonStyle(.plain)
-                                        .simultaneousGesture(TapGesture().onEnded { remember() })
                                 }
                             }
                             .padding(.vertical, 4)
@@ -232,7 +215,6 @@ struct SearchScreen: View {
                                         .frame(width: 120, alignment: .leading)
                                     }
                                     .buttonStyle(.plain)
-                                    .simultaneousGesture(TapGesture().onEnded { remember() })
                                 }
                             }
                             .padding(.vertical, 4)
@@ -243,17 +225,18 @@ struct SearchScreen: View {
                 if songs.count > max(ownRows, 1) {
                     Section("Songs") {
                         ForEach(songs.dropFirst(max(ownRows, 1))) { track in
-                            TrackRow(track: track) { remember(); player.play([track], source: "search") }
+                            TrackRow(track: track) { play(track) }
                         }
                     }
                 }
             }
         }
+        .environment(\.fromSearch, true)
         .overlay { if searching && songs.isEmpty && found == nil { ProgressView() } }
         .navigationTitle("Search")
         .navigationDestination(for: ArtistRef.self) { ArtistScreen(ref: $0) }
         .navigationDestination(for: AlbumRef.self) { AlbumScreen(ref: $0) }
-        .searchable(text: $query, prompt: "Songs, artists, albums")
+        .searchable(text: $query, prompt: "Songs, artists, albums or a mood")
         .searchFocused($typing)
         .scrollDismissesKeyboard(.immediately)                  // the results scroll: the keyboard goes
         // opening Search with nothing typed: straight to typing. Straight away is too early on iOS 26, where the field
@@ -262,7 +245,6 @@ struct SearchScreen: View {
             try? await Task.sleep(for: .milliseconds(400))
             if query.isEmpty { typing = true }
         }
-        .onSubmit(of: .search) { remember() }
         .task(id: query) {
             let typed = query.trimmingCharacters(in: .whitespaces)
             guard !typed.isEmpty else { found = nil; problem = nil; songs = []; yours = 0; return }
@@ -286,12 +268,12 @@ struct SearchScreen: View {
         }
     }
 
-    /// The search, kept at the top of Recent (once, the last 10) when you act on its results.
-    private func remember() {
-        let typed = query.trimmingCharacters(in: .whitespaces)
-        guard !typed.isEmpty else { return }
-        recentText = ([typed] + recent.filter { $0.caseInsensitiveCompare(typed) != .orderedSame }).prefix(10).joined(separator: "\n")
+    private func play(_ track: Track) {
+        player.play([track], source: "search")
+        library.chosen(track, fromSearch: true)
     }
+
+    private func forget(_ track: Track) { Task { await library.forgetSearched(track) } }
 }
 
 /// The first song, large, with a play button.
@@ -492,7 +474,7 @@ struct LibraryScreen: View {
         } message: {
             Text("This can't be undone.")
         }
-        .refreshable { if await Connectivity.shared.checkServer() { await library.refresh(); await library.refreshPlaylists() } }
+        .refreshable { if await Connectivity.shared.checkServer() { await library.refresh() } }
     }
 }
 
@@ -615,6 +597,8 @@ extension Array {
 struct TrackRow: View {
     @Environment(Player.self) private var player
     @Environment(DownloadStore.self) private var downloads
+    @Environment(LibraryStore.self) private var library
+    @Environment(\.fromSearch) private var fromSearch
     let track: Track
     var remove: (() -> Void)? = nil
     let play: () -> Void
@@ -633,20 +617,25 @@ struct TrackRow: View {
                 if downloads.isDownloading(track) { ProgressView().controlSize(.small) }
                 else if downloads.isDownloaded(track) { Image(systemName: "arrow.down.circle.fill").foregroundStyle(.secondary).font(.caption) }
                 if track.isExplicit { Image(systemName: "e.square.fill").foregroundStyle(.secondary).font(.caption) }
+                if library.isLiked(track) { Image(systemName: "heart.fill").foregroundStyle(.pink).font(.caption) }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(track.title), \(track.artistLine)\(track.isExplicit ? ", explicit" : "")")
+        .accessibilityLabel("\(track.title), \(track.artistLine)\(track.isExplicit ? ", explicit" : "")\(library.isLiked(track) ? ", liked" : "")")
         // swipe right: play next; swipe left: add to the queue (and remove, in a playlist you can edit)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button { player.playNext(track) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
-                .tint(.indigo)
+            Button { player.playNext(track); library.chosen(track, fromSearch: fromSearch) } label: {
+                Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+            .tint(.indigo)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if let remove { Button(role: .destructive, action: remove) { Label("Remove", systemImage: "trash") } }
-            Button { player.addToQueue(track) } label: { Label("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") }
-                .tint(.orange)
+            Button { player.addToQueue(track); library.chosen(track, fromSearch: fromSearch) } label: {
+                Label("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward")
+            }
+            .tint(.orange)
         }
         .songMenu(track)
     }
@@ -660,25 +649,28 @@ extension View {
 private struct SongMenu: ViewModifier {
     @Environment(Player.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(DownloadStore.self) private var downloads
+    @Environment(\.fromSearch) private var fromSearch
     let track: Track
     @State private var picking = false
-    @Environment(DownloadStore.self) private var downloads
+
+    private func chosen() { library.chosen(track, fromSearch: fromSearch) }
 
     func body(content: Content) -> some View {
         content.contextMenu {
-            Button { player.playNext(track) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
-            Button { player.addToQueue(track) } label: { Label("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") }
+            Button { player.playNext(track); chosen() } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
+            Button { player.addToQueue(track); chosen() } label: { Label("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") }
             Divider()
             let liked = library.isLiked(track)
-            Button { Task { await library.toggleLike(track) } } label: {
+            Button { Task { await library.toggleLike(track) }; chosen() } label: {
                 Label(liked ? "Unlike" : "Like", systemImage: liked ? "heart.slash" : "heart")
             }
             // the picker: which playlists already have the song, and add, add again or remove (AddToPlaylistSheet)
-            Button { picking = true } label: { Label("Add to Playlist…", systemImage: "text.badge.plus") }
+            Button { picking = true; chosen() } label: { Label("Add to Playlist…", systemImage: "text.badge.plus") }
             if downloads.isDownloaded(track) {
                 Button(role: .destructive) { downloads.remove(track) } label: { Label("Remove Download", systemImage: "arrow.down.circle.fill") }
             } else if !downloads.isDownloading(track) {
-                Button { Task { _ = await downloads.download(track) } } label: { Label("Download", systemImage: "arrow.down.circle") }
+                Button { Task { _ = await downloads.download(track) }; chosen() } label: { Label("Download", systemImage: "arrow.down.circle") }
             }
         }
         .sheet(isPresented: $picking) { AddToPlaylistSheet(track: track) }

@@ -1,14 +1,12 @@
 import SwiftUI
 
 /// The top of Home (15 Oct, as in the Windows app): the song playing, large, with the next three songs of Up Next
-/// beside it (under it where Home is narrower than 900 pt); with nothing playing, the last song played, to pick up
-/// again; with nothing ever played, nothing. Drawn again only when the song, its state or Up Next changes: while a
+/// beside it (under it where Home is narrower than 900 pt); with nothing playing, nothing. Drawn again only when the song, its state or Up Next changes: while a
 /// song plays the one moving part is the time line, which is Core Animation and changes its text once a second
 /// itself (PlaybackTimeline).
 struct NowHero: View {
     @AppStorage(Shown.upNextCard.key) private var showUpNext = Shown.upNextCard.on
     @Environment(Player.self) private var player
-    @Environment(LibraryStore.self) private var library
 
     var body: some View {
         #if DEBUG
@@ -24,8 +22,6 @@ struct NowHero: View {
                     UpNextCard(next: next)
                 }
             }
-        } else if let last = library.recent.first {
-            ResumeCard(track: last)
         }
     }
 }
@@ -210,45 +206,6 @@ private struct UpNextLine: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel("Play \(track.title)")
-    }
-}
-
-/// Nothing playing: the last song played, and a button that plays Recently Played again from the top.
-private struct ResumeCard: View {
-    let track: Track
-    @Environment(Player.self) private var player
-    @Environment(LibraryStore.self) private var library
-
-    var body: some View {
-        #if DEBUG
-        let _ = SelfTest.drew("home.resume", track.title)
-        #endif
-        let play = { player.play(library.recentQueue, startAt: 0) }
-        HStack(spacing: 0) {
-            Button(action: play) { ArtworkView(url: track.image, size: 84, radius: 10) }
-                .buttonStyle(.quiet(highlight: false))
-                .help("Play")
-                .accessibilityLabel("Play \(track.title)")
-            VStack(alignment: .leading, spacing: 0) {
-                Text("PICK UP WHERE YOU LEFT OFF")
-                    .textStyle(.caption, weight: .semibold)
-                    .foregroundStyle(.primary.opacity(0.55))
-                Text(track.title)
-                    .textStyle(.largeTitle, weight: .bold)
-                    .lineLimit(1)
-                    .padding(.top, 6)
-                Text(track.artistLine)
-                    .textStyle(.body)
-                    .foregroundStyle(.primary.opacity(0.65))
-                    .lineLimit(1)
-            }
-            .padding(.leading, 20)
-            Spacer(minLength: 16)
-            RoundPlay(size: 52, playing: false, help: "Play", action: play)
-        }
-        .padding(18)
-        .homePanel(radius: 22)
-        .selfTestFrame("home.resume")
     }
 }
 

@@ -79,7 +79,7 @@ extension SelfTest {
             if let song = (try? await API.search("despacito luis fonsi"))?.songs.first.map(Track.init) { player.play([song]) }
             try? await Task.sleep(for: .seconds(4))
             UserDefaults.standard.set(true, forKey: "lyricsTranslated")
-            for _ in 0..<150 where frames["lyrics.translation"] == nil { try? await Task.sleep(for: .milliseconds(100)) }
+            for _ in 0..<150 where LyricsTranslations.shared.lines.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
             player.seek(to: 40)
             await shot("lyrics", wait: 2)
             UserDefaults.standard.set(false, forKey: "lyricsTranslated")

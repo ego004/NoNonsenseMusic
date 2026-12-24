@@ -442,8 +442,7 @@ final class JamSession {
         radioAsking = true
         Task {
             defer { radioAsking = false }
-            guard let songs = try? await API.radio(seed: seed, exclude: exclude, limit: 10,
-                                                  skipRecent: Player.autoplaySkipsRecent), !songs.isEmpty,
+            guard let songs = try? await API.radio(seed: seed, exclude: exclude, limit: 10), !songs.isEmpty,
                   state?.roomID == room.roomID else { return }
             radioAskedAfter = last.key
             station = seed

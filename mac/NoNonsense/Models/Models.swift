@@ -68,7 +68,7 @@ nonisolated struct Listing: Codable, Hashable, Sendable {
     var quality: String { source == "jiosaavn" ? "AAC 320 kbps" : "AAC 128 kbps" }
 }
 
-nonisolated struct SearchSong: Codable, Sendable {
+nonisolated struct SearchSong: Codable, Sendable, Equatable {
     let title: String
     let artists: [String]?
     let duration: Int
@@ -106,6 +106,20 @@ nonisolated struct SearchResponse: Codable, Sendable {
     let songs: [SearchSong]
     let albums: [SearchAlbum]?
     let artists: [SearchArtist]?
+    /// The words name no artist or song, so they may describe a mood: a mix is offered for them. nil from a server before it.
+    let mix: Bool?
+}
+
+/// One of Home's moods: its name, and the words `GET /mood` is asked with.
+nonisolated struct Mood: Codable, Sendable, Hashable {
+    let name: String
+    let words: String
+}
+
+/// `GET /home`: songs you lately liked or searched for, liked songs you have not heard for a month, and the moods.
+nonisolated struct HomeShelves: Decodable, Sendable {
+    let back: [LibrarySong], missed: [LibrarySong]
+    let moods: [Mood]
 }
 
 // ---- albums and artists (MUS-20): read-only pages from the sources, nothing stored until an album is pinned ----
@@ -427,6 +441,11 @@ struct Track: Identifiable, Hashable {
     /// version here turned a click on the clean copy into the explicit one (audit, 7 Oct).
     func playing(_ listing: Listing) -> Track {
         Track(best: listing, listings: listings, image: image?.absoluteString, choosingVersion: false)
+    }
+
+    /// The same song with `more` copies than were known, after its own.
+    func with(copies more: [Listing]) -> Track {
+        Track(best: best, listings: listings + more, image: image?.absoluteString, choosingVersion: false)
     }
 
     /// Same song, whichever copy plays: the same set of listings. Every visible row asks this on every change of the

@@ -150,7 +150,6 @@ extension NoNonsenseApp {
         SelfTest.runAutoplayCheckIfAsked(player: player)
         SelfTest.runSearchScrollCheckIfAsked()
         SelfTest.runShotsIfAsked(account: account, library: library, player: player)
-        SelfTest.runTranslateCheckIfAsked(player: player, lyrics: lyrics)
         SelfTest.runTranslateIntoCheckIfAsked(player: player, lyrics: lyrics)
         SelfTest.runShellCheckIfAsked(account: account, library: library, player: player, downloads: downloads)
         SelfTest.runDownloadFilesCheckIfAsked(downloads: downloads)

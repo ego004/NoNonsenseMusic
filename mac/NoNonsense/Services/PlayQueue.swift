@@ -115,6 +115,14 @@ struct PlayQueue {
         return repeatMode == .off ? nil : (target + entries.count) % entries.count
     }
 
+    /// The playing song has `more` copies than were known: they come after its own.
+    mutating func addCopies(_ more: [Listing]) {
+        guard entries.indices.contains(index) else { return }
+        let old = entries[index]
+        entries[index] = Entry(track: old.track.with(copies: more), n: old.n, key: old.key, queued: old.queued, atEnd: old.atEnd,
+                               autoplay: old.autoplay)
+    }
+
     mutating func move(to i: Int) {
         if entries.indices.contains(i) { index = i }
     }

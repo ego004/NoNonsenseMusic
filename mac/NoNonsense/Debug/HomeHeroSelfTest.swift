@@ -7,8 +7,8 @@ import AVFoundation
 /// at 1180×760 and 1600×1000, Home with nothing playing and with five made-up songs loaded and paused (the Now card,
 /// Up Next under it or beside it), then playing: the time line must be the only part of Home that changes. The made-up
 /// songs play a minute of silence put in the audio cache, so the player really loads, pauses and plays with no server
-/// and no internet. Only the Resume card and Jump Back In's More arrow need songs the server knows (a search: the
-/// internet); without them those checks are skipped, and say so.
+/// and no internet. Only Jump Back In's More arrow needs songs the server knows (a search: the internet); without them
+/// those checks are skipped, and say so.
 extension SelfTest {
     private static var startedHomeHero = false
     /// Home's parts as they draw (they call `drew` from their bodies): how often each body ran, and what it showed last.
@@ -74,10 +74,10 @@ extension SelfTest {
 
             // A. a new account, nothing played: nothing at Home's top
             if player.current == nil && library.recent.isEmpty {
-                check("nothing played yet: no card at Home's top", homeDraws["home.now"] == nil && homeDraws["home.resume"] == nil)
+                check("nothing played yet: no card at Home's top", homeDraws["home.now"] == nil)
             }
 
-            // B. nothing playing, songs played before: the Resume card; Jump Back In's More arrow
+            // B. nothing playing, songs played before: Play and Jump Back In, with its More arrow
             var played = false
             if await onOwnTestServer(), let found = try? await API.search("the weeknd"), found.songs.count >= 2 {
                 var refused = 0
@@ -92,12 +92,11 @@ extension SelfTest {
                 report("homehero: the search found \(found.songs.count) songs, \(refused) of the plays were refused, Recently Played holds \(library.recent.count)")
                 played = !library.recent.isEmpty
             }
-            if !played { skip("the Resume card and the More arrow", "no songs the server knows (no internet, or not this test's server)") }
+            if !played { skip("Play and the More arrow", "no songs the server knows (no internet, or not this test's server)") }
             for size in sizes {
                 await resize(size.width, size.height)
                 if played {
-                    check("\(named(size)), nothing playing: the Resume card, with the last song played",
-                          frames["home.resume"] != nil && homeShows["home.resume"] == library.recent.first?.title, homeShows["home.resume"] ?? "no card")
+                    check("\(named(size)), nothing playing: one row to start from, and no card", frames["home.start"] != nil && frames["home.now"] == nil)
                 }
                 windowShot("homehero-\(named(size))-nothing-playing")
             }
@@ -237,17 +236,11 @@ extension SelfTest {
             }
             windowShot("homehero-\(named(sizes[1]))-playing")
 
-            // E. the queue emptied: the Resume card again
+            // E. the queue emptied: no card again
             frames["home.now"] = nil
-            frames["home.resume"] = nil
-            homeShows["home.resume"] = nil
             player.stop()
             try? await Task.sleep(for: .seconds(1))
-            if played {
-                check("the queue empty, songs played before: the Resume card, no Now card",
-                      frames["home.resume"] != nil && frames["home.now"] == nil && homeShows["home.resume"] == library.recent.first?.title,
-                      homeShows["home.resume"] ?? "no card")
-            }
+            check("the queue empty: no Now card", frames["home.now"] == nil)
 
             for song in songs { await AudioCache.shared.remove(song.best.key) }
             window.setFrame(saved, display: true)

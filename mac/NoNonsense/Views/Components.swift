@@ -850,6 +850,7 @@ struct LikeButton: View {
     var font: Font = .body
     @Environment(LibraryStore.self) private var library
     @Environment(ThemeStore.self) private var theme
+    @Environment(\.fromSearch) private var fromSearch
 
     /// Settings › Colours › Heart; System is the system pink.
     private var heart: Color { theme.color(.heart) ?? Color(nsColor: .systemPink) }
@@ -858,6 +859,7 @@ struct LikeButton: View {
         let liked = library.isLiked(track)
         Button {
             Task { await library.toggleLike(track) }
+            library.chosen(track, fromSearch: fromSearch)
         } label: {
             Image(systemName: liked ? "heart.fill" : "heart")
                 .font(font)

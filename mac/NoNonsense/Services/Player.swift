@@ -77,10 +77,12 @@ final class Player {
     /// AVPlayer's own playing / waiting / paused state, observed when it changes (no timer: see `position`)
     @ObservationIgnored private var controlStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var stallObserver: NSObjectProtocol?
     @ObservationIgnored private var cacheObserver: NSObjectProtocol?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var keyMonitor: Any?
-    @ObservationIgnored private var fallbacksTried = 0
+    /// The copies of this song already tried: a failed copy is not tried again.
+    @ObservationIgnored private var tried: Set<String> = []
     @ObservationIgnored private var failuresInARow = 0     // with repeat on, a queue where nothing plays must stop somewhere
     /// Which way the queue is being walked: -1 after ⏮, else 1. A song that will not load is passed in the same direction
     /// (it went forward whichever way you were going, so ⏮ onto a failing song jumped forward again, 29 Oct).
@@ -113,6 +115,11 @@ final class Player {
             let item = note.object as? AVPlayerItem
             MainActor.assumeIsolated { self?.itemEnded(item) }
         }
+        stallObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.playbackStalledNotification,
+                                                               object: nil, queue: .main) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            MainActor.assumeIsolated { self?.ranDry(item) }
+        }
         // the next song's file just came in: it can wait behind this one now (gapless)
         cacheObserver = NotificationCenter.default.addObserver(forName: AudioCache.stored, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.queueNext() }
@@ -144,11 +151,15 @@ final class Player {
 
     // MARK: - controls
 
+    /// Counts what was chosen to play: an answer that was waited for (a mood's songs) is dropped when it moved on.
+    @ObservationIgnored var choices = 0
+
     /// Plays `tracks` from song `i`. With shuffle on, song `i` plays first and the rest are shuffled.
     /// `keys` name the entries (a playlist's item ids) and `source` says where they came from ("playlist:<id>"),
     /// so later edits to that playlist reach this queue (`syncQueue`).
     func play(_ tracks: [Track], startAt i: Int = 0, keys: [String]? = nil, source: String? = nil) {
         guard tracks.indices.contains(i) else { return }
+        choices += 1
         if let jam { jam.add([tracks[i]], .now); return }   // in a jam: this song plays for the room at once, not the list
         reportSkipIfNeeded()
         heading = 1
@@ -260,8 +271,6 @@ final class Player {
 
     /// Up Next › Autoplay (on by default): when two songs or fewer are left, songs like the last one you chose are added.
     static var autoplay: Bool { UserDefaults.standard.object(forKey: "autoplay") as? Bool ?? true }
-    /// Settings › Playback › Autoplay (on by default): the server leaves out your last 50 played songs, skipped ones too.
-    static var autoplaySkipsRecent: Bool { UserDefaults.standard.object(forKey: "autoplaySkipsRecent") as? Bool ?? true }
     /// The queue's last song when Autoplay last had an answer: one request per last song, so a station with nothing new
     /// is not asked again and again.
     @ObservationIgnored private var radioAskedAfter: String?
@@ -280,12 +289,12 @@ final class Player {
         let seed = ["ytmusic", "youtube", "jiosaavn"].lazy.compactMap { source in chosen.listings.first { $0.source == source } }.first
             ?? chosen.best
         // every song in the queue, played ones too, each copy once: the station read on must not give them again (the
-        // server also leaves out what was played lately, unless that is switched off). As on Windows and Android
+        // server also leaves out what was played lately). As on Windows and Android
         var seen = Set<String>()
         let exclude = queue.flatMap(\.listings).filter { seen.insert($0.key).inserted }
         radioAsking = true
         Task {
-            let songs = try? await API.radio(seed: seed, exclude: exclude, skipRecent: Self.autoplaySkipsRecent)
+            let songs = try? await API.radio(seed: seed, exclude: exclude)
             radioAsking = false
             // another song was played meanwhile: the answer is not for its queue, and this request kept that queue from
             // asking, so it is asked for now (its Up Next stayed empty, and the music stopped after it)
@@ -317,6 +326,8 @@ final class Player {
     func togglePlayPause() {
         if let jam { jam.setPlaying(!isPlaying); return }          // what the button shows, as on Windows (docs/jam.md)
         guard current != nil else { return }
+        // waiting for the network, and paused meanwhile: play tries at once
+        if !isPlaying, let waiting { isPlaying = true; refreshBuffering(); waiting.cancel(); publish(); return }
         // after "Stopped: … Press play to try again" the loaded copy is the one that failed: play() on it did nothing
         // (isPlaying on, no sound). Play means: try this song again, from its first copy
         if !isPlaying, player.currentItem?.status == .failed { startCurrent(); return }
@@ -573,10 +584,11 @@ final class Player {
         guard let track = current else { return }
         resumeAt = nil
         resumeFromRoom = false
-        fallbacksTried = 0
         freshRetried = []
+        askedForCopies = false
+        networkTries = 0
         let first = downloads.file(for: track)?.listing ?? track.best   // a downloaded copy plays from the file
-        firstCopy = first.key
+        tried = [first.key]
         load(first)
         playReported = false                                      // reported when it is ready to play (statusChanged)
         announceNext()
@@ -584,9 +596,6 @@ final class Player {
 
     /// Whether this song's "play" has been reported (once, when it first becomes ready).
     @ObservationIgnored private var playReported = true
-
-    /// The copy the song started with: a downloaded one need not be `best`. The fallbacks are the others.
-    @ObservationIgnored private var firstCopy: String?
 
     /// `fromFile: false` streams even a downloaded copy (its file would not play). `start: false` loads it paused: a copy
     /// that fails while you have paused hands over to the next one without starting it (it always started, 8 Oct).
@@ -636,12 +645,14 @@ final class Player {
                 url = try await API.audioURL(listing)
             } catch {
                 guard mine == loads else { return }               // another song or copy since: this one no longer matters
+                if error is URLError { waitForNetwork(); return }
                 resolving = false
                 if let track = current { copyFailed(listing, of: track) }
                 return
             }
             guard mine == loads else { return }
             resolving = false
+            networkTries = 0
             StartTiming.shared.gotLink()
             // through the loader: bounded ranges (YouTube sends open-ended ones at playback speed), and the whole file
             // kept in the cache once it is in (TICKETS 0a, 0b, 8 Oct)
@@ -654,13 +665,85 @@ final class Player {
         }
     }
 
+    // MARK: - the network failed, not a copy
+
+    /// The waits between tries at a song when the network fails: about 30 s in all, what a phone needs to go from Wi-Fi to
+    /// mobile data or through a tunnel.
+    static var networkWaits: [Duration] = [.milliseconds(400), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15)]
+    @ObservationIgnored private var networkTries = 0
+    @ObservationIgnored private var waiting: Task<Void, Never>?
+
+    /// This song once more after a wait, from the next of its copies that has not failed: one source can be out of reach
+    /// while another answers. After the last wait it stops there and keeps the place, so play goes on from it. Every copy
+    /// was blamed and the song passed over, all within a second of the network going (24 Dec). `resolving` stays on: the
+    /// spinner shows, and a pause meanwhile is kept.
+    private func waitForNetwork() {
+        guard let track = current else { return }
+        position = resumeAt ?? 0
+        guard networkTries < Self.networkWaits.count else {
+            networkTries = 0
+            resolving = false
+            if jam != nil {
+                isBuffering = false
+                show("Couldn't play “\(track.title)”. The jam plays on.", seconds: 6)
+                return
+            }
+            restoredAt = resumeAt ?? 0                            // play starts it again from here
+            isPlaying = false
+            refreshBuffering()
+            show("No connection. Press play to try again.", seconds: 10)
+            publish()
+            return
+        }
+        let wait = Self.networkWaits[networkTries], mine = loads
+        networkTries += 1
+        if networkTries > 1 { show("No connection. Trying again…") }
+        waiting = Task {
+            try? await Task.sleep(for: wait)                      // play pressed meanwhile ends the wait (togglePlayPause)
+            waiting = nil
+            guard mine == loads, let track = current, let last = playingListing else { return }
+            tried.remove(last.key)                                // the network's fault, not this copy's
+            let copies = track.listings, at = (copies.firstIndex { $0.key == last.key } ?? 0) + 1
+            let next = (copies[at...] + copies[..<at]).first { !tried.contains($0.key) } ?? last
+            tried.insert(next.key)
+            load(next, start: isPlaying)
+        }
+    }
+
+    /// Whether the server was asked for other copies of this song.
+    @ObservationIgnored private var askedForCopies = false
+
+    /// Every copy known has failed: the server is asked once for others of the same recording (a video taken down is often
+    /// there under another id, or on the other source), before the song is given up on.
+    private func findCopies(of track: Track, from at: Double, because reason: String?) {
+        guard !askedForCopies else { giveUp(track, because: reason); return }
+        askedForCopies = true
+        loads += 1
+        let mine = loads
+        resolving = true
+        refreshBuffering()
+        Task {
+            var more: [Listing] = []
+            do { more = try await API.copies(of: track.listings) } catch {
+                guard mine == loads else { return }
+                if error is URLError { askedForCopies = false; if at > 1 { resumeAt = at }; waitForNetwork(); return }
+            }
+            guard mine == loads else { return }
+            resolving = false
+            guard let next = more.first else { giveUp(track, because: reason); return }
+            order.addCopies(more)
+            tried.insert(next.key)
+            load(next, start: isPlaying)
+            if at > 1 { resumeAt = at }
+        }
+    }
+
     /// Now Playing's source menu: the song now playing switches to another of its copies, from the same moment.
     func switchCopy(to listing: Listing) {
         guard current != nil, listing.key != playingListing?.key else { return }
         let at = livePosition
-        fallbacksTried = 0
+        tried = [listing.key]
         freshRetried = []
-        firstCopy = listing.key
         resumeAt = at
         load(listing, start: isPlaying)
     }
@@ -747,6 +830,7 @@ final class Player {
     private func attach(_ item: AVPlayerItem, for listing: Listing) {
         prepare(item, for: listing)
         observe(item)
+        player.automaticallyWaitsToMinimizeStalling = false       // the last song may have run dry (ranDry)
         player.replaceCurrentItem(with: item)
         // you may have paused or played while its address was on its way: as you left it
         if isPlaying { player.play() }
@@ -907,9 +991,10 @@ final class Player {
         order.move(to: index)
         resumeAt = nil
         resumeFromRoom = false
-        fallbacksTried = 0
+        tried = [listing.key]
         freshRetried = []
-        firstCopy = listing.key
+        askedForCopies = false
+        networkTries = 0
         position = 0
         playingQuality = nil
         audioLength = nil
@@ -1141,14 +1226,9 @@ final class Player {
         // a copy that fails mid-song: the next one starts from the same moment, not from 0:00
         let at = livePosition
         Task { await AudioCache.shared.remove(failed.key) }        // a cached file that would not play is fetched again
-        // every copy but the one it started with: excluding `best` instead retried a broken downloaded copy that was not
-        // `best`, and never tried `best` (audit, 7 Oct)
-        let others = track.listings.filter { $0.key != (firstCopy ?? track.best.key) }
-
         // another copy exists: switch to it at once, then say why the first one failed
-        if fallbacksTried < others.count {
-            let next = others[fallbacksTried]
-            fallbacksTried += 1
+        if let next = track.listings.first(where: { !tried.contains($0.key) }) {
+            tried.insert(next.key)
             load(next, start: isPlaying)
             if at > 1 { resumeAt = at }
             Task {
@@ -1175,15 +1255,19 @@ final class Player {
                 if answer?.status == 307 {
                     load(failed, fromFile: false, start: isPlaying)
                     if at > 1 { resumeAt = at }
+                } else if answer == nil {
+                    if at > 1 { resumeAt = at }
+                    resolving = true
+                    waitForNetwork()
                 } else {
-                    giveUp(track, because: Self.reason(answer, failed))
+                    findCopies(of: track, from: at, because: Self.reason(answer, failed))
                 }
             }
             return
         }
 
         if !youtube { Task { await API.refresh(failed) } }                        // still fix the server's cache for next time
-        giveUp(track, because: nil)
+        findCopies(of: track, from: at, because: nil)
     }
 
     private func giveUp(_ track: Track, because reason: String?) {
@@ -1226,6 +1310,9 @@ final class Player {
     }
 
     /// A message above the player bar for a few seconds (a newer one replaces it).
+    /// A line above the player bar, from what was asked to play (Start).
+    func say(_ message: String) { show(message) }
+
     private func show(_ message: String, seconds: Double = 4) {
         errorMessage = message
         problems += 1
@@ -1287,6 +1374,21 @@ final class Player {
             errorMessage = nil
         }
         slowMessage = nil
+    }
+
+    /// The sound ran out before the rest of the song was in. AVPlayer stops for good there (setUp: it is not to wait at a
+    /// song's start), so the song stood silent under a pause button, whatever came in later (24 Dec). Now it waits, with the
+    /// spinner, and plays on by itself; when the rest will not come, the next copy goes on from the same second.
+    private func ranDry(_ item: AVPlayerItem?) {
+        guard item === player.currentItem, isPlaying, let listing = playingListing else { return }
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.play()
+        refreshBuffering()
+        let mine = loads
+        Task {
+            guard await !AudioDownloads.shared.finished(listing.key), mine == loads, let track = current else { return }
+            copyFailed(listing, of: track)
+        }
     }
 
     private func itemEnded(_ item: AVPlayerItem?) {

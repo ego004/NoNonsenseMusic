@@ -40,7 +40,7 @@ You need two things: the app, and a server for it to connect to. You can run the
 
 Download the Mac, Windows or Android app from the [latest release](../../releases/latest). The release notes explain how to connect it to a server.
 
-The Mac app runs on macOS 15 or later. On macOS 26 it uses Liquid Glass and translates on the device; on macOS 15 it uses the older materials and translates online. To build it yourself, you need Xcode 26:
+The Mac app runs on macOS 15 or later. On macOS 26 it uses Liquid Glass; on macOS 15 it uses the older materials. To build it yourself, you need Xcode 26:
 
 ```bash
 brew install xcodegen
@@ -107,7 +107,6 @@ The Mac app is written in SwiftUI and follows the platform closely.
 - On a Force Touch trackpad, scrubbing, reordering a playlist and errors give haptic feedback.
 - The window's transparency can be adjusted, and its background takes its colours from the current cover.
 - Two looks: Classic, which follows the Mac's own apps, and New, the redesign. Settings › Appearance › Look.
-- Lyrics are translated on the device for the languages Apple supports.
 - Media keys and Control Center control playback.
 - Keyboard shortcuts cover playback, volume, search and lyrics.
 - What you are listening to can be shown on your Discord profile.

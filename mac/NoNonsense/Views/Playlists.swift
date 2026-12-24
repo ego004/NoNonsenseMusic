@@ -306,9 +306,10 @@ struct NamePlaylistSheet: View {
 struct AddToPlaylistMenu: View {
     let track: Track
     @Environment(LibraryStore.self) private var library
+    @Environment(\.fromSearch) private var fromSearch
 
     var body: some View {
-        Button("Add to Playlist…") { library.addToPlaylistRequest = track }
+        Button("Add to Playlist…") { library.addToPlaylistRequest = track; library.chosen(track, fromSearch: fromSearch) }
     }
 }
 
@@ -319,9 +320,13 @@ struct SongLibraryActions: View {
     let track: Track
     @Environment(LibraryStore.self) private var library
     @Environment(DownloadStore.self) private var downloads
+    @Environment(\.fromSearch) private var fromSearch
 
     var body: some View {
-        Button(library.isLiked(track) ? "Remove from Liked" : "Like") { Task { await library.toggleLike(track) } }
+        Button(library.isLiked(track) ? "Remove from Liked" : "Like") {
+            Task { await library.toggleLike(track) }
+            library.chosen(track, fromSearch: fromSearch)
+        }
         AddToPlaylistMenu(track: track)
         if downloads.available {
             if downloads.isDownloading(track) {
@@ -330,7 +335,10 @@ struct SongLibraryActions: View {
                 Button("Remove Download") { downloads.remove(track) }
                 Button("Show in Finder") { downloads.revealInFinder(track) }
             } else {
-                Button("Download") { Task { await downloads.download(track) } }
+                Button("Download") {
+                    Task { await downloads.download(track) }
+                    library.chosen(track, fromSearch: fromSearch)
+                }
             }
         }
     }

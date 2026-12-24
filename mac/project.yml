@@ -95,6 +95,7 @@ targets:
       - path: NoNonsense/Views/Compat.swift     # Liquid Glass on iOS 26, a material in the same shape before
       - path: NoNonsense/Views/StudioSection.swift   # Settings › Playback › Studio, shared with the Mac
       - path: NoNonsense/Views/AddToPlaylistSheet.swift   # the Add to Playlist picker, shared with the Mac
+      - path: NoNonsense/Views/StartRow.swift   # Home's Play and moods, and Search's mix, shared with the Mac
     info:
       path: NoNonsense-iOS/Info.plist
       properties:

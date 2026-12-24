@@ -574,26 +574,23 @@ struct LyricsPanel: View {
                 let target = LyricsTranslations.target(translateInto)
                 let key = LyricsTranslations.Key(song: track.id, target: target)
                 let translations = LyricsTranslations.shared
-                // any lyrics can be translated (English into Hindi too): Translate shows for all of them, unless they are
-                // already in the language chosen, as this Mac is sure or Google said (20 Oct, as in the Windows app)
+                // any lyrics can be translated (English into Hindi too): Translate shows for all of them (20 Oct)
                 let lines: Lyrics? = if case .found(let found) = state, !found.lines.isEmpty { found } else { nil }
-                let already = lines.map { translations.isAlready(key, lines: $0.lines) } ?? false
-                let translated = translating && !already && lines != nil
                 // Translate for any lyrics; with it on, the language menu always shows, saying "Already in English" when
                 // there is nothing to translate into it, so another language is one pick away (English into Hindi, 20 Oct)
-                header(state, notes: notes, canTranslate: lines != nil, already: lines != nil && already && translating,
-                       credit: translated ? translations.credits[key] : nil)
-                Group {
-                    if translated, let found = lines {
-                        // one view per song and language: another language chosen translates the song again
-                        TranslatedLyricsView(songID: track.id, found: found,
-                                             language: translations.language(of: track.id, lines: found.lines), target: target,
-                                             active: shown, notes: notes?.byLine(found.lines) ?? [:], notesURL: notes?.url)
-                            .id(key)
-                    } else {
-                        content(state, track: track, notes: notes)
+                header(state, notes: notes, canTranslate: lines != nil, already: translations.alreadyIn.contains(key))
+                if translating, let found = lines, translations.failed.contains(key) {
+                    HStack(spacing: 8) {
+                        Text("Couldn't translate these lyrics").textStyle(.caption).foregroundStyle(.secondary)
+                        Button("Try Again") { translations.retry(key, for: track, found.lines) }.controlSize(.small)
                     }
+                    .padding(.horizontal, 16).padding(.bottom, 6)
                 }
+                // the lyrics stay while their translation is on its way, and it comes in under each line
+                content(state, track: track, notes: notes, translations: translating ? translations.lines[key] : nil)
+                    .onChange(of: translating && lines != nil ? key : nil, initial: true) { _, wanted in
+                        if let wanted, let lines { translations.ask(wanted, for: track, lines.lines) }
+                    }
                     // a no-op when the song start already asked. Only while this panel shows in an open Now Playing
                     // (both are kept, hidden, between uses), so Settings › Lyrics › "Only when I open Lyrics" still
                     // means that
@@ -613,11 +610,10 @@ struct LyricsPanel: View {
         return Locale(identifier: code).localizedString(forLanguageCode: code)?.capitalized ?? "your language"
     }
 
-    private func header(_ state: LyricsStore.State?, notes: GeniusNotes?, canTranslate: Bool, already: Bool, credit: String?) -> some View {
+    private func header(_ state: LyricsStore.State?, notes: GeniusNotes?, canTranslate: Bool, already: Bool) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text("Lyrics").textStyle(.headline)
             Spacer()
-            // their translation, made on this Mac or by Google
             if canTranslate {
                 // a labelled toggle, pressed while on: the bubble icon alone said nothing about what it did (29 Oct)
                 Toggle(isOn: $translating) { Label("Translate", systemImage: "translate") }
@@ -646,10 +642,7 @@ struct LyricsPanel: View {
                     .help("Translate into")
                 }
             }
-            // translated, who translated them ("Translated on this Mac"); else where the lyrics are from
-            if let credit {
-                Text(credit).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
-            } else if case .found(let found) = state, let source = found.sourceName {
+            if case .found(let found) = state, let source = found.sourceName {
                 Text(found.synced ? "from \(source)" : "from \(source), not synced")
                     .textStyle(.caption).foregroundStyle(.secondary)
             }
@@ -665,7 +658,7 @@ struct LyricsPanel: View {
         .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 6)
     }
 
-    @ViewBuilder private func content(_ state: LyricsStore.State?, track: Track, notes: GeniusNotes?) -> some View {
+    @ViewBuilder private func content(_ state: LyricsStore.State?, track: Track, notes: GeniusNotes?, translations: [String]?) -> some View {
         switch state {
         case .found(let found) where found.lines.isEmpty:
             message("Couldn't find lyrics", symbol: "quote.bubble", shown: "none")
@@ -674,10 +667,10 @@ struct LyricsPanel: View {
             // One view per song: with the next song's lyrics already fetched, the view was kept across the change, and
             // its running task went on lighting lines by the previous song's times (audit, 7 Oct)
             TimedLyricsView(lyrics: found, startLine: found.line(at: player.livePosition + 0.1), active: shown,
-                            notes: notes?.byLine(found.lines) ?? [:], notesURL: notes?.url)
+                            notes: notes?.byLine(found.lines) ?? [:], notesURL: notes?.url, translations: translations)
                 .id(track.id)
         case .found(let found):
-            PlainLyricsView(lyrics: found, notes: notes?.byLine(found.lines) ?? [:], notesURL: notes?.url)
+            PlainLyricsView(lyrics: found, notes: notes?.byLine(found.lines) ?? [:], notesURL: notes?.url, translations: translations)
         case .unreachable:
             message("Couldn't reach the server", symbol: "wifi.exclamationmark", shown: "unreachable") {
                 Button("Try Again") { lyrics.fetch(track) }
@@ -1177,12 +1170,20 @@ private struct PlainLyricsView: View {
     let lyrics: Lyrics
     var notes: [Int: GeniusNote] = [:]
     var notesURL: String?
+    var translations: [String]?                   // each line's, under the line as sung
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: translations == nil ? 8 : 14) {
                 ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { i, line in
-                    if let note = notes[i] {
+                    if let translations, translations.indices.contains(i), !translations[i].isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(line.text).textStyle(.callout).foregroundStyle(.secondary)
+                            Text(translations[i]).lyricsStyle()
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                    } else if let note = notes[i] {
                         NotedLine(text: line.text, note: note, url: notesURL)
                     } else {
                         Text(line.text.isEmpty ? " " : line.text)

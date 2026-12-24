@@ -53,6 +53,120 @@ final class LibraryStore {
             // a failure keeps the last good lists; the connection banner (Connectivity) says when the server is gone
         }
         await refreshPlaylists()
+        await refreshHome()
+    }
+
+    // MARK: - Home's shelves and the search history (24 Dec)
+
+    /// As the server last said, and as they are kept on disk.
+    private nonisolated struct Home: Codable, Equatable, Sendable {
+        var back: [LibrarySong] = [], missed: [LibrarySong] = [], searched: [LibrarySong] = []
+        var new: [SearchSong] = []
+        var moods: [Mood] = []
+    }
+    @ObservationIgnored private var home = Home()
+
+    /// Songs lately liked or searched for: Home's Jump Back In.
+    private(set) var back: [Track] = []
+    /// Liked songs not heard for a month.
+    private(set) var missed: [Track] = []
+    /// The songs found by searching, the last first.
+    private(set) var searched: [Track] = []
+    /// Songs by artists new to you, the same all day.
+    private(set) var new: [Track] = []
+    private(set) var moods: [Mood] = []
+
+    /// When the server last gave Home's shelves: they are asked for again after homeFresh seconds.
+    @ObservationIgnored private var homeAnswered: Date?
+    private static let homeFresh: TimeInterval = 600
+    /// The searches the server has not answered yet, by song: each gives the song's id there, nil when it did not get it.
+    @ObservationIgnored private var tellings: [String: Task<UUID?, Never>] = [:]
+
+    /// Each by itself: one the server cannot give (or does not know, being older) leaves what is on screen.
+    private func refreshHome() async {
+        if let homeAnswered, Date.now.timeIntervalSince(homeAnswered) < Self.homeFresh { return }
+        let mine = account
+        async let shelves = try? API.home()
+        async let searches = searchesTold()
+        async let unheard = try? API.discover()
+        if let h = await shelves, mine == account {
+            homeAnswered = .now
+            change { $0.back = h.back; $0.missed = h.missed; $0.moods = h.moods }
+        }
+        if let songs = await searches, mine == account {
+            // one the server still does not have stays, on top
+            change { $0.searched = $0.searched.filter { s in s.id == Self.unnamed && !songs.contains { Self.holds($0, Set(s.listings.map(\.key))) } } + songs }
+        }
+        if let songs = await unheard, mine == account { change { $0.new = songs } }
+    }
+
+    /// The server's search history, once it was told of the songs searched for while it was out of reach, the first one
+    /// first: they were dropped at the next refresh.
+    private func searchesTold() async -> [LibrarySong]? {
+        let mine = account
+        for song in home.searched.reversed() where song.id == Self.unnamed && tellings[Track(song).id] == nil {
+            guard (try? await API.addSearched(song.listings)) != nil, mine == account else { break }
+        }
+        return try? await API.searched()
+    }
+
+    /// Only what changed is assigned (see lastLiked); `rebuild`: the other version plays now, so every track again.
+    private func change(rebuild: Bool = false, _ edit: (inout Home) -> Void = { _ in }) {
+        let old = home
+        edit(&home)
+        if rebuild || home.back != old.back { back = home.back.map(Track.init) }
+        if rebuild || home.missed != old.missed { missed = home.missed.map(Track.init) }
+        if rebuild || home.searched != old.searched { searched = home.searched.map(Track.init) }
+        if rebuild || home.new != old.new { new = home.new.map(Track.init) }
+        if home.moods != old.moods { moods = home.moods }
+        if home != old { save() }
+    }
+
+    /// `songs` with `track` at the top, once; a new one without its id, which it gets once the server has it in the list.
+    private func first(_ track: Track, in songs: [LibrarySong]) -> [LibrarySong] {
+        let keys = Set(track.listings.map(\.key))
+        return [songs.first { Self.holds($0, keys) } ?? stored(track).with(id: Self.unnamed)] + songs.filter { !Self.holds($0, keys) }
+    }
+
+    /// `track` was played, liked or queued from a search: first in the history and on Home at once. Nothing is said when
+    /// the server does not get it: the song itself plays.
+    func searchedFor(_ track: Track) async {
+        let mine = account
+        change { $0.searched = first(track, in: $0.searched); $0.back = first(track, in: $0.back) }
+        let telling = Task { try? await API.addSearched(track.listings) }
+        tellings[track.id] = telling
+        let id = await telling.value
+        guard mine == account else { return }
+        if tellings[track.id] == telling { tellings[track.id] = nil }
+        guard let id else { return }
+        let keys = Set(track.listings.map(\.key))
+        change { home in
+            if let i = home.searched.firstIndex(where: { Self.holds($0, keys) }) { home.searched[i] = home.searched[i].with(id: id) }
+        }
+    }
+
+    /// The same from a row's button: `fromSearch` is the row's own (EnvironmentValues.fromSearch), false in every other list.
+    func chosen(_ track: Track, fromSearch: Bool) {
+        if fromSearch { Task { await searchedFor(track) } }
+    }
+
+    /// Takes one song out of the search history, or (nil) all of them.
+    func forgetSearched(_ track: Track? = nil) async {
+        let before = home.searched, mine = account
+        let keys = Set(track?.listings.map(\.key) ?? [])
+        var id = before.first { Self.holds($0, keys) }?.id
+        change { home in home.searched.removeAll { track == nil || Self.holds($0, keys) } }
+        // one just added has no id until the server answers, and is there only from then
+        if let track { if let telling = tellings[track.id] { id = await telling.value } }
+        else { for telling in tellings.values { _ = await telling.value } }
+        if track != nil, id == nil || id == Self.unnamed { return }              // it never got there
+        do {
+            try await API.forgetSearched(track == nil ? nil : id)
+        } catch {
+            guard mine == account else { return }
+            change { $0.searched = before }
+            show("Couldn't clear that from your searches: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - kept between launches (16 Dec)
@@ -61,6 +175,7 @@ final class LibraryStore {
     private nonisolated struct Saved: Codable, Sendable {
         let server: String
         let liked: [LibrarySong], recent: [LibrarySong], playlists: [PlaylistSummary]
+        let home: Home?                          // nil in a file from before 24 Dec
     }
     private static let savedFile = TokenStore.appFolder.appending(path: "library.json")
     /// false in self-tests, whose accounts are new each run.
@@ -77,13 +192,14 @@ final class LibraryStore {
             (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
         }.value
         guard let saved, saved.server == API.baseURL.absoluteString, lastLiked == nil, lastRecent == nil else { return }
-        if playlists.isEmpty { playlists = saved.playlists }       // first: applying the songs saves all three again
+        if playlists.isEmpty { playlists = saved.playlists }       // these first: applying the songs saves everything again
+        if home == Home(), let kept = saved.home { change { $0 = kept } }
         apply(liked: saved.liked, recent: saved.recent)
     }
 
     private func save() {
         guard keeps, let liked = lastLiked, let recent = lastRecent else { return }
-        let saved = Saved(server: API.baseURL.absoluteString, liked: liked, recent: recent, playlists: playlists)
+        let saved = Saved(server: API.baseURL.absoluteString, liked: liked, recent: recent, playlists: playlists, home: home)
         write { try? JSONEncoder().encode(saved).write(to: $0, options: .atomic) }
     }
 
@@ -122,6 +238,7 @@ final class LibraryStore {
     private func apply(liked newLiked: [LibrarySong]?, recent newRecent: [LibrarySong]?) {
         let rebuild = Track.prefersExplicit != builtExplicit          // the other version plays now: every track again
         builtExplicit = Track.prefersExplicit
+        if rebuild { change(rebuild: true) }
         var changed = false
         // a like or unlike still on its way is not in the server's list yet: it stays as the screen has it
         if let l = newLiked.map({ Self.liked(server: $0, pending: Array(pendingLikes.values)) }) ?? lastLiked,
@@ -207,7 +324,11 @@ final class LibraryStore {
         let taken = index.flatMap { lastLiked?[$0] }
         let song = wasLiked ? nil : stored(track)
         if wasLiked { likedKeys.subtract(keys); dropFromLiked(keys) }
-        else { likedKeys.formUnion(keys); if let song { putInLiked(song, at: 0) } }
+        else {
+            likedKeys.formUnion(keys)
+            if let song { putInLiked(song, at: 0) }
+            change { $0.back = first(track, in: $0.back) }                   // Home has it at once too
+        }
         pendingLikes[track.id] = PendingLike(keys: keys, liked: !wasLiked, song: song)
         likePresses[track.id, default: 0] += 1
         let press = likePresses[track.id]
@@ -305,6 +426,8 @@ final class LibraryStore {
         account += 1
         liked = []; recent = []; likedKeys = []; songIDs = [:]
         lastLiked = nil; lastRecent = nil
+        home = Home(); homeAnswered = nil; tellings = [:]
+        back = []; missed = []; searched = []; new = []; moods = []
         forgetSaved()                                              // the next account does not see this one's
         playlists = []; details = [:]; localEdits = [:]
         likeTurns = [:]; likePresses = [:]; pendingLikes = [:]; membership = nil

@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// The first screen: your music at a glance, laid out as in the Windows app (15 Oct). A one-line greeting over the song
-/// playing and what comes next (NowHero); then recently played as a shelf of covers, your library (Liked Songs,
-/// Downloads and every playlist) as a grid of small tiles, and liked songs as compact rows three high that scroll
-/// sideways. Each section has See All. A new library shows one friendly step as well. Sections fade up one after
-/// another (not with Reduce Motion).
+/// The first screen, as in the other apps (24 Dec): one row that plays in one tap (StartPills) over the song playing and
+/// what comes next (NowHero); then the songs you lately liked or searched for, songs by artists new to you, liked songs
+/// you have not heard for a month, and your library (Liked Songs, Downloads and every playlist) as a grid of small tiles.
+/// A new library shows one friendly step as well. Sections fade up one after another (not with Reduce Motion).
 struct HomeView: View {
     let open: (Destination) -> Void
     @Environment(LibraryStore.self) private var library
@@ -16,7 +15,6 @@ struct HomeView: View {
     @AppStorage(Shown.nowPlayingCard.key) private var showNowPlaying = Shown.nowPlayingCard.on
     @AppStorage(Shown.jumpBackIn.key) private var showJumpBackIn = Shown.jumpBackIn.on
     @AppStorage(Shown.homeLibrary.key) private var showLibrary = Shown.homeLibrary.on
-    @AppStorage(Shown.homeLiked.key) private var showLiked = Shown.homeLiked.on
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
 
@@ -39,6 +37,7 @@ struct HomeView: View {
                             .textStyle(.title2, weight: .bold)
                             .foregroundStyle(.primary.opacity(0.85))
                     }
+                    if StartPills.any(library) { StartShelf() }
                     if look == .new, showNowPlaying {
                         NowHero()
                             .selfTestFrame("home.hero")
@@ -58,22 +57,14 @@ struct HomeView: View {
                     .padding(.bottom, 32)
                     .appear(appeared, order: 1, reduceMotion: reduceMotion)
                 }
-                if showJumpBackIn, !library.recent.isEmpty {
-                    section("Jump Back In", seeAll: .section(.recent)) {
-                        RecentShelf(tracks: Array(library.recent.prefix(20)), side: cardSize) { player.play(library.recentQueue, startAt: $0) }
-                    }
-                    .padding(.bottom, 32)
-                    .appear(appeared, order: 1, reduceMotion: reduceMotion)
-                }
+                // a song plays alone, and Autoplay goes on from it; New to You plays on through the shelf
+                if showJumpBackIn { shelf("Jump Back In", back, order: 1) { player.play([back[$0]]) } }
+                shelf("New to You", library.new, order: 2) { player.play(library.new, startAt: $0) }
+                shelf("It’s Been a While", library.missed, order: 3) { player.play([library.missed[$0]]) }
                 // always there, with Liked Songs at least (even with no songs yet), as in the Windows app
                 if showLibrary {
                     section("Your Library", seeAll: .section(.library), gap: 10) { LibraryGrid(open: open) }
-                        .padding(.bottom, 32)
-                        .appear(appeared, order: 2, reduceMotion: reduceMotion)
-                }
-                if showLiked, !library.liked.isEmpty {
-                    section("Liked Songs", seeAll: .section(.liked)) { likedRows }
-                        .appear(appeared, order: 3, reduceMotion: reduceMotion)
+                        .appear(appeared, order: 4, reduceMotion: reduceMotion)
                 }
             }
             .padding(.horizontal, 32)
@@ -94,30 +85,38 @@ struct HomeView: View {
 
     // MARK: sections
 
-    /// A section's title, and See All with a chevron at its right (15 Oct, as in the Windows app).
-    private func section<Content: View>(_ title: String, seeAll: Destination, gap: CGFloat = 8,
+    /// Liked or searched for lately; until there are any, what you played last.
+    private var back: [Track] { library.back.isEmpty ? Array(library.recent.prefix(20)) : library.back }
+
+    @ViewBuilder private func shelf(_ title: String, _ tracks: [Track], order: Int, play: @escaping (Int) -> Void) -> some View {
+        if !tracks.isEmpty {
+            section(title) { SongShelf(title: title, tracks: tracks, side: cardSize, play: play) }
+                .padding(.bottom, 32)
+                .appear(appeared, order: order, reduceMotion: reduceMotion)
+        }
+    }
+
+    /// A section's title, and See All with a chevron at its right (15 Oct, as in the Windows app) where there is more.
+    private func section<Content: View>(_ title: String, seeAll: Destination? = nil, gap: CGFloat = 8,
                                         @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: gap) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).textStyle(.title2, weight: .bold)
                 Spacer()
-                Button { open(seeAll) } label: {
-                    HStack(spacing: 4) {
-                        Text("See All")
-                        Image(systemName: "chevron.right").imageScale(.small)
+                if let seeAll {
+                    Button { open(seeAll) } label: {
+                        HStack(spacing: 4) {
+                            Text("See All")
+                            Image(systemName: "chevron.right").imageScale(.small)
+                        }
                     }
+                    .buttonStyle(.quiet)
+                    .textStyle(.body, weight: .medium)
+                    .foregroundStyle(.primary.opacity(0.7))
                 }
-                .buttonStyle(.quiet)
-                .textStyle(.body, weight: .medium)
-                .foregroundStyle(.primary.opacity(0.7))
             }
             content()
         }
-    }
-
-    private var likedRows: some View {
-        let tracks = Array(library.liked.prefix(24))
-        return LikedShelf(tracks: tracks) { player.play(library.liked, startAt: $0) }
     }
 
     private var firstStep: some View {
@@ -153,30 +152,54 @@ private extension View {
     }
 }
 
-// MARK: - Jump Back In
+// MARK: - Shelves
 
-/// Jump Back In: the songs played last, as covers in a row that scrolls sideways. Made once, not lazily: a lazy stack
+/// Play and the moods, on one line that scrolls sideways as the shelves do.
+private struct StartShelf: View {
+    @State private var scroller = ShelfScroller.Handle()
+    @State private var more = false
+    @State private var before = false
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            StartPills()
+                .background(ScrollElasticity(vertical: .none))
+                .background(ShelfScroller(handle: scroller, more: { more = $0 }, before: { before = $0 }))
+        }
+        .scrollIndicators(.never)
+        .defaultScrollAnchor(.leading)
+        .shelf(margin: 32)
+        .clipShape(SidewaysClip())
+        .shelfArrows(scroller, more: more, before: before)
+        .selfTestFrame("home.start")
+    }
+}
+
+/// A shelf of songs: covers in a row that scrolls sideways. Made once, not lazily: a lazy stack
 /// threw away the covers scrolled past and made them again on the way back (that stuttered); it scrolls freely:
 /// stopping on a cover felt like snapping (7 Oct). As in the Windows app (15 Oct) it is cut off at the page margins,
 /// and a round More arrow over its right end, there while more lies that way, moves it on by 80% of its width. The
 /// arrow's state is the shelf's own: it changes as you scroll, and redraws the shelf only.
-private struct RecentShelf: View {
+private struct SongShelf: View {
+    let title: String
     let tracks: [Track]
     let side: CGFloat
     let play: (Int) -> Void
     @State private var scroller = ShelfScroller.Handle()
     @State private var more = false
     @State private var before = false            // something lies to the left: the shelf was moved on (a mouse has no sideways wheel)
+    /// The shelf the self-tests move and read: Home's first.
+    private var watched: Bool { title == "Jump Back In" }
 
     var body: some View {
         #if DEBUG
-        let _ = SelfTest.drew("home.shelf", more ? "more" : "end")
+        let _ = watched ? SelfTest.drew("home.shelf", more ? "more" : "end") : ()
         #endif
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 20) {
                 ForEach(Array(tracks.enumerated()), id: \.element.id) { i, track in
                     CoverTile(track: track, side: side) { play(i) }
-                        .selfTestFrame("home.cover:\(i)")
+                        .selfTestFrame(watched ? "home.cover:\(i)" : "home.\(title):\(i)")
                 }
             }
             .padding(.vertical, 12)                         // room for the hover lift and its shadow
@@ -189,9 +212,10 @@ private struct RecentShelf: View {
         // .shelf stops at the page column's edges: this cuts the covers off at the margins, as the rest of the page is
         .clipShape(SidewaysClip())
         .shelfArrows(scroller, more: more, before: before)
-        .selfTestFrame("home.recentShelf")
+        .selfTestFrame(watched ? "home.recentShelf" : "home.\(title)")
         #if DEBUG
         .onAppear {                                          // the click, when a click cannot reach
+            guard watched else { return }
             SelfTest.homeShelfMore = { scroller.view?.moveOn() }
             SelfTest.homeShelfBack = { scroller.view?.moveBack() }
             SelfTest.homeShelfReading = { scroller.view?.reading }
@@ -238,40 +262,6 @@ private struct ShelfArrows: ViewModifier {
 private extension View {
     func shelfArrows(_ scroller: ShelfScroller.Handle, more: Bool, before: Bool) -> some View {
         modifier(ShelfArrows(scroller: scroller, more: more, before: before))
-    }
-}
-
-/// Liked Songs on Home: three rows of song tiles, filled down each column, moving sideways (arrows as Jump Back In's).
-private struct LikedShelf: View {
-    let tracks: [Track]
-    let play: (Int) -> Void
-    @State private var scroller = ShelfScroller.Handle()
-    @State private var more = false
-    @State private var before = false
-
-    var body: some View {
-        let rows = max(1, min(3, tracks.count))
-        ScrollView(.horizontal) {
-            // three rows, filled down each column. Made once, not lazily (see RecentShelf); scrolls freely
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
-                ForEach(0..<rows, id: \.self) { row in
-                    GridRow {
-                        ForEach(Array(stride(from: row, to: tracks.count, by: rows)), id: \.self) { i in
-                            CompactSongTile(track: tracks[i], width: 300) { play(i) }
-                                .frame(height: 60)
-                        }
-                    }
-                }
-            }
-            .background(ScrollElasticity(vertical: .none))   // a shelf moves sideways only
-            .background(ShelfScroller(handle: scroller, more: { more = $0 }, before: { before = $0 }))
-        }
-        .scrollIndicators(.never)
-        .defaultScrollAnchor(.leading)
-        .shelf(margin: 32)
-        .clipShape(SidewaysClip())                           // cut off at the page margins, as Jump Back In is
-        .shelfArrows(scroller, more: more, before: before)
-        .selfTestFrame("home.likedShelf")
     }
 }
 
@@ -577,67 +567,5 @@ private struct PlaylistLoadsAndMenu: ViewModifier {
                 Divider()
                 PlaylistRoleActions(playlist: playlist)
             }
-    }
-}
-
-/// A song as a compact row (cover, title, artists) for the sideways grids on Home. Click plays it; right-click
-/// has the same menu as a full row.
-struct CompactSongTile: View {
-    let track: Track
-    let width: CGFloat
-    let play: () -> Void
-    @Environment(Player.self) private var player
-
-    var body: some View {
-        CompactSongFace(track: track, width: width)
-            .contentShape(.rect)
-            .onTapGesture(perform: play)
-            .contextMenu {
-                Button("Play", action: play)
-                Button("Play Next") { player.playNext(track) }
-                Button("Add to Queue") { player.addToQueue(track) }
-                Divider()
-                SongLibraryActions(track: track)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityLabel("Play \(track.title)")
-            #if DEBUG
-            .onAppear { SelfTest.appeared["compact song row", default: 0] += 1 }
-            #endif
-    }
-}
-
-/// What a compact tile shows, and the hover, in a view of their own: a hover redraws only this, not the tile and its
-/// menu (built again on every redraw). The overlay is always there and only fades in and out: added and removed on
-/// each hover, it laid the tile out again, and tiles passing under the pointer while a shelf scrolled did that
-/// over and over (8% of a core while hovering, 7 Oct). Sizes as in the Windows app (15 Oct).
-private struct CompactSongFace: View {
-    let track: Track
-    let width: CGFloat
-    @Environment(Player.self) private var player
-    @State private var hovering = false
-
-    var body: some View {
-        let current = player.current.map { $0.isSameSong(as: track) } ?? false
-        HStack(spacing: 10) {
-            ArtworkView(url: track.image, size: 48, radius: 6)
-                .overlay {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.black.opacity(0.35))
-                        PlayingSpeaker(playing: current && player.isPlaying, font: .caption)
-                    }
-                    .opacity(hovering || current ? 1 : 0)
-                }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).textStyle(.body, weight: .medium).lineLimit(1)
-                Text(track.artistLine).textStyle(.subheadline).foregroundStyle(.primary.opacity(0.66)).lineLimit(1)
-            }
-            Spacer(minLength: 4)
-        }
-        .padding(6)
-        .frame(width: width, alignment: .leading)
-        .background(.primary.opacity(hovering ? 0.06 : 0), in: .rect(cornerRadius: 10, style: .continuous))
-        .onHover { hovering = $0 }                         // instant: a fade per hover redrew the window ~15 times
     }
 }

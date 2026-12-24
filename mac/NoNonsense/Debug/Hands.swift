@@ -444,7 +444,7 @@ extension SelfTest {
             if await ready("home") {
             NotificationCenter.default.post(name: .selfTestOpen, object: Destination.section(.home))
             try? await Task.sleep(for: .seconds(2))
-            for shelfName in ["home.recentShelf", "home.likedShelf"] {
+            for shelfName in ["home.recentShelf", "home.It’s Been a While"] {
             if let shelf = frames[shelfName], let content = window.contentView {
                 report("hands: Home: \(shelfName)")
                 let at = CGPoint(x: shelf.midX, y: shelf.midY)

@@ -279,6 +279,9 @@ final class CommandBarState {
             JamPanelState.shared.shown = true                       // the jam's popover, under its toolbar button
         })
         all.append(Command(label: "New Playlist…", symbol: "plus", suggested: idle) { library.newPlaylistRequest = .init(track: nil) })
+        all += library.moods.map { mood in
+            Command(label: "Play \(mood.name)", symbol: "play", detail: "Mood") { Task { await Start.mood(player, mood.words, name: mood.name) } }
+        }
         for item in [SidebarItem.home, .library, .liked, .recent, .downloads, .friends] where item != .downloads || downloads.available {
             all.append(Command(label: item.title, symbol: item.symbol, suggested: idle && (item == .library || item == .liked)) {
                 context.open(.section(item))
@@ -337,6 +340,7 @@ final class CommandBarState {
             command.run()
         case .song(let song, _):
             if toUpNext { context?.player.addToQueue(song) } else { context?.player.play([song]) }
+            context?.library.chosen(song, fromSearch: true)
         case .all(let words):
             context?.search(words)
         }

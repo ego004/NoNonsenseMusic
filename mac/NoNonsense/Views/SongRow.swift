@@ -17,6 +17,8 @@ struct SongRow: View {
     /// False where the list handles the double-click (a list you can reorder: see `row`).
     var doubleClickPlays = true
     @Environment(Player.self) private var player
+    @Environment(LibraryStore.self) private var library
+    @Environment(\.fromSearch) private var fromSearch
     @State private var expanded = false
 
     /// True for any copy of this song: playing a chosen listing changes `best`, not the song.
@@ -43,17 +45,17 @@ struct SongRow: View {
     }
 
     private var row: some View {
-        SongRowLine(track: track, number: number, expanded: $expanded) { player.play(queue, startAt: index, keys: keys, source: source) }
+        SongRowLine(track: track, number: number, expanded: $expanded, play: play)
             .contentShape(.rect)
             // off in a list you reorder: any double-tap gesture on a row, simultaneous or not, takes the mouse-down the
             // list needs to start a drag, so a playlist's songs could not be dragged (real input, 8 Oct). There the list
             // itself plays on a double-click (PlaylistView)
-            .simultaneousGesture(TapGesture(count: 2).onEnded { player.play(queue, startAt: index, keys: keys, source: source) },
+            .simultaneousGesture(TapGesture(count: 2).onEnded(play),
                                  including: doubleClickPlays ? .all : .subviews)
             .contextMenu {
-                Button("Play") { player.play(queue, startAt: index, keys: keys, source: source) }
-                Button("Play Next") { player.playNext(track) }
-                Button("Add to Queue") { player.addToQueue(track) }
+                Button("Play", action: play)
+                Button("Play Next") { player.playNext(track); library.chosen(track, fromSearch: fromSearch) }
+                Button("Add to Queue") { player.addToQueue(track); library.chosen(track, fromSearch: fromSearch) }
                 Divider()
                 SongLibraryActions(track: track)
                 Divider()
@@ -70,11 +72,17 @@ struct SongRow: View {
             }
     }
 
+    private func play() {
+        player.play(queue, startAt: index, keys: keys, source: source)
+        library.chosen(track, fromSearch: fromSearch)
+    }
+
     /// Plays one chosen copy in place, so the rest of the list still follows it.
     private func play(_ listing: Listing) {
         var chosen = queue
         chosen[index] = track.playing(listing)
         player.play(chosen, startAt: index, keys: keys, source: source)
+        library.chosen(track, fromSearch: fromSearch)
     }
 }
 

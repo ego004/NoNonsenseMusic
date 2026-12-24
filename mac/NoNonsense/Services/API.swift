@@ -77,17 +77,60 @@ enum API {
         init(_ listing: Listing) { source = listing.source; sourceID = listing.id }
     }
     private struct RadioBody: Encodable {
-        let seed: RadioRef; let exclude: [RadioRef]; let limit: Int; let skipRecent: Bool
-        enum CodingKeys: String, CodingKey { case seed, exclude, limit; case skipRecent = "skip_recent" }
+        let seed: RadioRef; let exclude: [RadioRef]; let limit: Int
     }
     private nonisolated struct RadioReply: Decodable { let songs: [SearchSong] }
 
-    /// `POST /radio`: songs like `seed`, leaving out `exclude` and, with `skipRecent`, what you played lately.
-    static func radio(seed: Listing, exclude: [Listing], limit: Int = 20, skipRecent: Bool) async throws -> [SearchSong] {
-        let body = RadioBody(seed: RadioRef(seed), exclude: exclude.suffix(100).map(RadioRef.init), limit: limit,
-                             skipRecent: skipRecent)
+    /// `POST /radio`: songs to go on with from `seed`, leaving out `exclude` and what you played lately.
+    static func radio(seed: Listing, exclude: [Listing], limit: Int = 20) async throws -> [SearchSong] {
+        let body = RadioBody(seed: RadioRef(seed), exclude: exclude.suffix(100).map(RadioRef.init), limit: limit)
         let reply: RadioReply = try await send("POST", path: "radio", body: body)
         return reply.songs
+    }
+
+    // Home and one tap to music (24 Dec)
+
+    static func home() async throws -> HomeShelves { try await get(baseURL.appending(path: "home")) }
+
+    /// Songs by artists new to you, the same all day.
+    static func discover() async throws -> [SearchSong] { try await get(baseURL.appending(path: "discover")) }
+
+    /// One song you love, to press play on. A 404 means there is none yet.
+    static func start() async throws -> LibrarySong { try await get(baseURL.appending(path: "start")) }
+
+    /// Songs for a mood, or for any words about one, from the playlists people named with them.
+    static func mood(_ words: String) async throws -> [SearchSong] {
+        try await get(baseURL.appending(path: "mood").appending(queryItems: [URLQueryItem(name: "words", value: words)]))
+    }
+
+    /// The songs you found by searching, the last first.
+    static func searched() async throws -> [LibrarySong] { try await get(baseURL.appending(path: "searched")) }
+
+    static func addSearched(_ listings: [Listing]) async throws -> UUID {
+        let ref: SongRef = try await send("POST", path: "searched", body: LibraryBody(listings: listings))
+        return ref.songID
+    }
+
+    /// One of them, or (nil) all.
+    static func forgetSearched(_ songID: UUID?) async throws {
+        try await sendNoContent("DELETE", path: songID.map { "searched/\($0.path)" } ?? "searched")
+    }
+
+    private nonisolated struct CopiesReply: Decodable { let listings: [Listing] }
+
+    /// Other copies of the same recording than `known`, none of which plays.
+    static func copies(of known: [Listing]) async throws -> [Listing] {
+        let reply: CopiesReply = try await send("POST", path: "copies", body: LibraryBody(listings: known))
+        return reply.listings
+    }
+
+    private struct TranslateBody: Encodable { let title: String; let artists: [String]; let lines: [String]; let target: String }
+    nonisolated struct Translation: Decodable, Sendable { let lines: [String]; let same: Bool }
+
+    /// Each lyric line in `target` ("" where there is nothing to show), and whether they are in that language already.
+    static func translate(_ lines: [String], of track: Track, to target: String) async throws -> Translation {
+        try await send("POST", path: "translate",
+                       body: TranslateBody(title: track.title, artists: track.artists, lines: lines, target: target))
     }
 
     static func album(_ ref: AlbumRef) async throws -> AlbumDetail {
