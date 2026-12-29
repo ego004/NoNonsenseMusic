@@ -93,7 +93,7 @@ void main() {
     refuse.complete();
     await settle();
     expect((audio.loaded.length, p.isPlaying, p.message), (1, false, null));
-  });
+  }, skip: Platform.isWindows ? 'a YouTube song plays there only once it is whole, so none is cut off while it plays' : null);
 
   test('a song known only on YouTube is looked for on JioSaavn while the one before it plays, and starts there', () async {
     server.onJioSaavn['Second'] = copy('jiosaavn', 'second');
