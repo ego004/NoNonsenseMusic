@@ -97,6 +97,9 @@ class PlayQueue {
   List<Entry> get upcoming => index + 1 < entries.length ? entries.sublist(index + 1) : [];
   List<Track> get upNext => upcoming.map((e) => e.track).toList();
 
+  /// With the queue repeating, the songs that come round after its last one, down to the one playing.
+  List<Track> get fromTop => repeat == Repeat.all ? entries.take(index + 1).map((e) => e.track).toList() : const [];
+
   /// The song Autoplay's station follows: the last one in the queue that Autoplay did not add.
   Track? get autoplaySeed => entries.where((e) => !e.autoplay).lastOrNull?.track;
 

@@ -44,12 +44,32 @@ void main() {
     expect(autoplay.due(q, enabled: true)!.seed.id, 'id-mine', reason: 'a song the user queues is the station from then on');
   });
 
-  test('never with repeat on, with Autoplay off, or while a jam decides', () {
+  test('with one song repeating, yes: ⏭ needs somewhere to go', () {
+    expect(Autoplay().due(queueOf(2)..repeat = Repeat.one, enabled: true), isNotNull);
+  });
+
+  test('a request that failed is made again', () {
+    final autoplay = Autoplay();
+    final q = queueOf(2);
+    expect(autoplay.due(q, enabled: true), isNotNull);
+    expect(autoplay.due(q, enabled: true), isNull, reason: 'being asked');
+    autoplay.failed(q.tracks.last);
+    expect(autoplay.due(q, enabled: true), isNotNull);
+  });
+
+  test('a late failure for a queue that is gone does not ask twice for the new one', () {
+    final autoplay = Autoplay();
+    final old = queueOf(2), now = queueOf(3, at: 1);
+    expect(autoplay.due(old, enabled: true), isNotNull);
+    expect(autoplay.due(now, enabled: true), isNotNull);
+    autoplay.failed(old.tracks.last);
+    expect(autoplay.due(now, enabled: true), isNull, reason: 'its own request is still out');
+  });
+
+  test('never while the queue repeats, with Autoplay off, or while a jam decides', () {
     final autoplay = Autoplay();
     final q = queueOf(2);
     q.repeat = Repeat.all;
-    expect(autoplay.due(q, enabled: true), isNull);
-    q.repeat = Repeat.one;
     expect(autoplay.due(q, enabled: true), isNull);
     q.repeat = Repeat.off;
     expect(autoplay.due(q, enabled: false), isNull);

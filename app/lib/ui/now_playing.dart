@@ -6,6 +6,7 @@ import 'browse_nav.dart';
 import 'browse_widgets.dart';
 import 'concept.dart';
 import '../core/models.dart';
+import '../core/play_queue.dart';
 import '../core/settings.dart';
 import 'copy_menu.dart';
 import 'cover.dart';
@@ -570,6 +571,9 @@ class _FittedArtworkState extends State<_FittedArtwork> {
 /// Songs Autoplay added come after those the user queued, under their own heading. The ∞ switches Autoplay.
 class UpNext extends StatelessWidget {
   const UpNext({super.key});
+
+  /// How many of the songs that come round are listed: enough to know what is next.
+  static const _shownFromTop = 5;
   @override
   Widget build(BuildContext context) {
     final s = Scope.of(context);
@@ -584,6 +588,7 @@ class UpNext extends StatelessWidget {
         final heading = entries.indexWhere(
           (e) => e.autoplay,
         ); // where Autoplay's part begins; -1: none
+        final top = p.queue.fromTop; // what comes round after the last song, with the queue repeating
         // A tap or a click plays the song: it is already queued, so there is nothing to select it for. A phone
         // long-presses for the song's menu and drags by the handle, so a swipe scrolls (the whole row was draggable: a
         // swipe picked a song up instead, 13 Oct). A mouse right-clicks and drags the row.
@@ -658,8 +663,19 @@ class UpNext extends StatelessWidget {
                 ],
               ),
             ),
+            if (p.queue.repeat != Repeat.off)
+              Padding(
+                padding: const EdgeInsets.only(left: 6),
+                child: Row(children: [
+                  Icon(p.queue.repeat == Repeat.one ? FluentIcons.arrow_repeat_1_24_regular : FluentIcons.arrow_repeat_all_24_regular,
+                      size: 18, color: theme.colorScheme.primary),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(p.queue.repeat == Repeat.one ? 'Repeating this song' : 'Repeating the queue')),
+                  TextButton(onPressed: () => p.setRepeat(Repeat.off), child: const Text('Turn Off')),
+                ]),
+              ),
             Expanded(
-              child: entries.isEmpty
+              child: entries.isEmpty && top.isEmpty
                   ? Padding(
                       padding: const EdgeInsets.all(6),
                       child: Text(
@@ -674,6 +690,23 @@ class UpNext extends StatelessWidget {
                   : ReorderableListView.builder(
                       buildDefaultDragHandles: false,
                       itemCount: entries.length + (heading < 0 ? 0 : 1),
+                      footer: top.isEmpty
+                          ? null
+                          : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(6, 14, 6, 4),
+                                child: Text('From the Top', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: muted)),
+                              ),
+                              for (final (i, t) in top.take(_shownFromTop).indexed)
+                                ListTile(
+                                  dense: true,
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                                  leading: Cover(t.image, size: 36),
+                                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  subtitle: Text(t.artistLine, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  onTap: () => p.jump(i),
+                                ),
+                            ]),
                       onReorderItem: (from, to) {
                         // `to` is the row's index after the move
                         if (from == heading) return;

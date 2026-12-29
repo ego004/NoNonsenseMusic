@@ -87,6 +87,8 @@ class AppServer extends http.BaseClient {
   List<Listing> others = const []; // what /copies finds
   final onJioSaavn = <String, Listing>{}; // what JioSaavn's own search finds, by the title searched for
   final searched = <String>[]; // the searches made there
+  List<Listing> radio = const []; // what Autoplay's request is answered with
+  int radioAsked = 0, radioFails = 0; // how often it was asked; how many of the next ones fail
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -111,11 +113,19 @@ class AppServer extends http.BaseClient {
       final found = [for (final e in onJioSaavn.entries) if (asked.startsWith(e.key)) {'id': e.value.id}];
       return http.StreamedResponse(Stream.value(utf8.encode(jsonEncode({'results': found}))), 200, request: request);
     }
+    if (path == '/radio') {
+      radioAsked++;
+      if (radioFails > 0) {
+        radioFails--;
+        return http.StreamedResponse(Stream.value(utf8.encode('{"detail": "unavailable right now"}')), 502, request: request);
+      }
+    }
     final body = request is http.Request && request.body.isNotEmpty ? jsonDecode(request.body) : null;
     if (path == '/events') events.add((body as Map)['type'] as String);
     final (status, answer) = switch (path) {
       '/ws-ticket' => (200, {'ticket': 't', 'expires_in': 30}),
       '/jam' => (201, room),
+      '/radio' => (200, {'songs': [for (final l in radio) {'best': l.toJson(), 'listings': [l.toJson()]}]}),
       '/copies' => (200, {'listings': [
           for (final l in (body as Map)['jiosaavn'] == null
               ? others

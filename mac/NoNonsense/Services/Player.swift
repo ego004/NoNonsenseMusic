@@ -223,14 +223,22 @@ final class Player {
     }
 
     /// off → all → one → off
-    func cycleRepeat() {
-        order.repeatMode = order.repeatMode.next
+    func cycleRepeat() { setRepeat(order.repeatMode.next) }
+
+    func setRepeat(_ mode: PlayQueue.Repeat) {
+        order.repeatMode = mode
         UserDefaults.standard.set(order.repeatMode.rawValue, forKey: "repeat")
         announceNext()
     }
 
     /// Up Next as Now Playing shows it: the songs after the current one, each with its own id (a song can be in twice).
     var upNextEntries: [PlayQueue.Entry] { order.upcoming }
+
+    /// What Up Next says about repeat. Nothing in a jam: the room decides what plays next.
+    var repeatSaid: String? { jam == nil ? order.repeatMode.said : nil }
+
+    /// With the queue repeating, the first of the songs that come round after the last: enough to know what is next.
+    var fromTop: [Track] { jam == nil ? Array(order.fromTop.prefix(5)) : [] }
 
     /// Up Next rearranged by hand; offsets count from the next song.
     func moveUpNext(fromOffsets offsets: IndexSet, toOffset destination: Int) {
@@ -322,9 +330,10 @@ final class Player {
     }
 
     /// Asks the server's radio (POST /radio) for songs like the last one you chose. Not in a jam (the room decides), not
-    /// with repeat on (the queue never runs out). A list played from its middle goes round to its first songs before that.
+    /// while the queue repeats (it never runs out; one song that repeats still needs others for ⏭). A list played from
+    /// its middle goes round to its first songs before that.
     private func refillIfNeeded() {
-        guard Self.autoplay, jam == nil, order.repeatMode == .off else { return }
+        guard Self.autoplay, jam == nil, order.repeatMode != .all else { return }
         let left = autoplayLeft
         if left >= 2 {
             autoplayLeft = 0

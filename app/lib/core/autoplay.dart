@@ -20,8 +20,9 @@ class RadioRequest {
 /// Autoplay (Up Next › ∞): when two songs or fewer are left, songs like the last one the user chose are added so the
 /// music does not stop. The decision is a plain value so each rule has a unit test; the Player makes the request.
 ///
-/// The rules match the Mac app's Player.refillIfNeeded: never with repeat on (the queue never runs out), never while a
-/// jam decides what plays, and one request per last song, so a station with nothing new is not asked again and again.
+/// The rules match the Mac app's Player.refillIfNeeded: never while the queue repeats (it never runs out; one song that
+/// repeats still needs others for ⏭), never while a jam decides what plays, and one request per last song, so a station
+/// with nothing new is not asked again and again.
 class Autoplay {
   /// Songs left in Up Next at or below which the queue is refilled.
   static const lowWater = 2;
@@ -40,9 +41,14 @@ class Autoplay {
   /// Forgets the last song asked after, for a new queue.
   void reset() => _askedAfter = null;
 
+  /// The request made after [last] got no answer (offline, a busy server): it is made again at the next song.
+  void failed(Track last) {
+    if (_askedAfter == last.best.key) _askedAfter = null;
+  }
+
   /// Returns the request to make now, or null. Calling it counts as asking: the same last song is not asked after twice.
   RadioRequest? due(PlayQueue queue, {required bool enabled, bool blocked = false}) {
-    if (!enabled || blocked || queue.repeat != Repeat.off) return null;
+    if (!enabled || blocked || queue.repeat == Repeat.all) return null;
     final left = _left;
     if (left >= 2) {
       // two in a row: what it had lined up is not what you want

@@ -339,15 +339,35 @@ private struct UpNextSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, next in
-                    TrackRow(track: next) { player.jump(to: player.index + 1 + i) }
+                if let said = player.repeatSaid {
+                    Section {
+                        HStack {
+                            Label(said, systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
+                            Spacer()
+                            Button("Turn Off") { player.setRepeat(.off) }.buttonStyle(.borderless).foregroundStyle(Color.accentColor)
+                        }
+                    }
                 }
-                .onMove { player.moveUpNext(fromOffsets: $0, toOffset: $1) }
-                .onDelete { $0.forEach { player.removeFromUpNext(at: $0) } }
+                if !player.upNext.isEmpty {
+                    Section {
+                        ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, next in
+                            TrackRow(track: next) { player.jump(to: player.index + 1 + i) }
+                        }
+                        .onMove { player.moveUpNext(fromOffsets: $0, toOffset: $1) }
+                        .onDelete { $0.forEach { player.removeFromUpNext(at: $0) } }
+                    }
+                }
+                if !player.fromTop.isEmpty {
+                    Section("From the Top") {
+                        ForEach(Array(player.fromTop.enumerated()), id: \.offset) { i, track in
+                            TrackRow(track: track) { player.jump(to: i) }
+                        }
+                    }
+                }
             }
             .contentMargins(.top, 8, for: .scrollContent)
             .fadesAtBottom()
-            .overlay { if player.upNext.isEmpty { ContentUnavailableView("Nothing up next", systemImage: "list.bullet") } }
+            .overlay { if player.upNext.isEmpty && player.fromTop.isEmpty { ContentUnavailableView("Nothing up next", systemImage: "list.bullet") } }
             .navigationTitle("Up Next")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { if !player.upNext.isEmpty { ToolbarItem(placement: .topBarLeading) { EditButton() } } }

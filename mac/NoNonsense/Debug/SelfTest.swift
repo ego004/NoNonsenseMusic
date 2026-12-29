@@ -374,7 +374,9 @@ enum SelfTest {
         check("repeat off: the end stops", q.indexAfterEnd() == nil && q.indexAfterNext() == nil)
         q.repeatMode = .all
         check("repeat all: the end starts over", q.indexAfterEnd() == 0 && q.indexAfterNext() == 0)
+        check("repeat all: Up Next knows what comes round", q.fromTop.map(\.title).joined() == "abcde", q.fromTop.map(\.title).joined())
         q.repeatMode = .one
+        check("repeat one: nothing comes round", q.fromTop.isEmpty)
         check("repeat one: a song that ends plays again", q.indexAfterEnd() == 4)
         check("repeat one: ⏭ still moves on", q.indexAfterNext() == 0)
         q.move(to: 0); q.repeatMode = .off

@@ -1314,6 +1314,7 @@ struct UpNextView: View {
 
     private var queue: some View {
         let entries = player.upNextEntries                 // a copy of the queue's tail: once, not three times (#12)
+        let top = player.fromTop
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Up Next").textStyle(.headline)
@@ -1327,7 +1328,15 @@ struct UpNextView: View {
                 }
             }
             .padding(.horizontal, 16).padding(.top, 16)
-            if entries.isEmpty {
+            if let said = player.repeatSaid {
+                HStack {
+                    Label(said, systemImage: player.repeatMode == .one ? "repeat.1" : "repeat").textStyle(.callout)
+                    Spacer()
+                    Button("Turn Off") { withAnimation(.snappy) { player.setRepeat(.off) } }.buttonStyle(.quiet).foregroundStyle(.tint)
+                }
+                .padding(.horizontal, 16)
+            }
+            if entries.isEmpty && top.isEmpty {
                 Text("Nothing queued. Play a list, or right-click a song › Play Next or Add to Queue.")
                     .textStyle(.callout).foregroundStyle(.secondary)
                     .padding(.horizontal, 16).padding(.bottom, 16)
@@ -1366,6 +1375,17 @@ struct UpNextView: View {
                             .selfTestFrame("upNext.row:\(offset)")
                         }
                     }, canDrag: { $0.id != UpNextItem.autoplayHeading.id })
+                    if !top.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("From the Top").textStyle(.subheadline, weight: .semibold).foregroundStyle(.secondary)
+                                .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 6)
+                            ForEach(Array(top.enumerated()), id: \.offset) { i, track in
+                                UpNextRow(track: track) { player.jump(to: i) }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6)
+                    }
                 }
                 .animation(.snappy(duration: 0.3), value: entries.map(\.id))
                 .padding(.bottom, 8)
@@ -1380,7 +1400,7 @@ struct UpNextView: View {
 private struct UpNextRow: View {
     let track: Track
     let play: () -> Void
-    let remove: () -> Void
+    var remove: (() -> Void)? = nil            // none for a song that comes round again: it is not waiting in the queue
     @State private var hovering = false
 
     var body: some View {
@@ -1394,7 +1414,7 @@ private struct UpNextRow: View {
                 Text(track.artistLine).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
-            if hovering {
+            if hovering, let remove {
                 Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(.tertiary)   // drag me
                     .transition(.opacity)
                 Button(action: remove) { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
@@ -1413,7 +1433,7 @@ private struct UpNextRow: View {
             Divider()
             SongLibraryActions(track: track)
             Divider()
-            Button("Remove from Up Next", role: .destructive, action: remove)
+            if let remove { Button("Remove from Up Next", role: .destructive, action: remove) }
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)

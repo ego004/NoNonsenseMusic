@@ -8,6 +8,8 @@ struct PlayQueue {
         case off, all, one
         /// off → all → one → off: the order the repeat button steps through, as in Apple Music.
         var next: Repeat { switch self { case .off: .all; case .all: .one; case .one: .off } }
+        /// What Up Next says while it is on.
+        var said: String? { switch self { case .off: nil; case .all: "Repeating the queue"; case .one: "Repeating this song" } }
         var label: String { switch self { case .off: "Off"; case .all: "All"; case .one: "One" } }
         /// The repeat button's tooltip: what it does now, and what the next press does.
         var help: String {
@@ -62,6 +64,8 @@ struct PlayQueue {
     var nextTrack: Track? { entries.indices.contains(index + 1) ? entries[index + 1].track : nil }
     /// The entries after the current one, in play order: what Up Next shows (each with its own key, for a list).
     var upcoming: [Entry] { entries.indices.contains(index + 1) ? Array(entries[(index + 1)...]) : [] }
+    /// With the queue repeating, the songs that come round after its last one, down to the one playing.
+    var fromTop: [Track] { repeatMode == .all ? entries.prefix(index + 1).map(\.track) : [] }
     /// The song Autoplay's station follows: the last one in the queue that Autoplay did not add.
     var autoplaySeed: Track? { entries.last { !$0.autoplay }?.track }
 

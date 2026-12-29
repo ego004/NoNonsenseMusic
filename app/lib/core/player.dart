@@ -291,7 +291,13 @@ class Player extends ChangeNotifier implements JamPlayer {
     notifyListeners();
   }
 
-  void cycleRepeat() => _set(() => queue.repeat = queue.repeat.next);
+  void cycleRepeat() => setRepeat(queue.repeat.next);
+
+  /// Up Next may need Autoplay's songs now: it has none of them while the queue repeats.
+  void setRepeat(Repeat to) {
+    _set(() => queue.repeat = to);
+    _refill();
+  }
 
   int _pauses = 0; // each pause the app asked for: a play retried by _play gives way to one
 
@@ -1098,7 +1104,7 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// A list played from its middle goes round to its first songs before that.
   Future<void> _refill() async {
     final waiting = queue.upcoming.length;
-    if (autoplay && jam == null && queue.repeat == Repeat.off && waiting <= Autoplay.lowWater && queue.goRound()) {
+    if (autoplay && jam == null && queue.repeat != Repeat.all && waiting <= Autoplay.lowWater && queue.goRound()) {
       _announce();
       notifyListeners();
       return;
@@ -1106,11 +1112,12 @@ class Player extends ChangeNotifier implements JamPlayer {
     final due = _autoplay.due(queue, enabled: autoplay, blocked: jam != null);
     if (queue.upcoming.length != waiting) notifyListeners();
     if (due == null) return;
+    final last = queue.tracks.last;
     final List<Track> songs;
     try {
       songs = await Catalog.radio(due.seed, due.exclude, left: due.left);
     } catch (_) {
-      return; // not asked again until the queue's last song changes, or a new queue
+      return _autoplay.failed(last);
     }
     if (songs.isEmpty || queue.tracks.lastOrNull?.id != due.lastId) return; // the queue changed meanwhile
     final queued = {for (final t in queue.tracks) ...t.listings.map((l) => l.key)};
