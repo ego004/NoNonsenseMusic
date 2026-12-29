@@ -372,11 +372,12 @@ struct Track: Identifiable, Hashable {
     let image: URL?
     let best: Listing            // the copy to play (the server's pick_best)
     let listings: [Listing]      // every copy: fallbacks, "N versions"
+    let chosen: Bool             // `best` is a copy you picked yourself: nothing plays in its place
 
     var artistLine: String { artists.joined(separator: ", ") }
 
-    /// `choosingVersion: false`: `serverBest` plays as given (a copy you picked yourself), whatever Settings › Playback says.
-    init(best serverBest: Listing, listings: [Listing], image: String? = nil, choosingVersion: Bool = true) {
+    /// `choosingVersion: false`: `serverBest` plays as given, whatever Settings › Playback says. `chosen`: you picked it.
+    init(best serverBest: Listing, listings: [Listing], image: String? = nil, choosingVersion: Bool = true, chosen: Bool = false) {
         // your version (Settings › Playback): when a song has both, the explicit or the clean one plays and is shown.
         // The server picks by source and popularity, which chose the clean Les (7 Oct)
         let wantExplicit = Track.prefersExplicit
@@ -401,6 +402,7 @@ struct Track: Identifiable, Hashable {
         self.duration = best.duration
         self.image = Track.coverURL(image: image, listings: [best] + listings)
         self.best = best
+        self.chosen = chosen
         // the default copy first, then copies from the same source, then the rest; songs before videos, most popular first.
         // The listings list shows this order, and a failed copy falls back in this order.
         let others = listings.filter { $0.key != best.key }.sorted {
@@ -440,12 +442,12 @@ struct Track: Identifiable, Hashable {
     /// The same song, but playing one specific copy (chosen from its listings). Exactly that copy: re-choosing the
     /// version here turned a click on the clean copy into the explicit one (audit, 7 Oct).
     func playing(_ listing: Listing) -> Track {
-        Track(best: listing, listings: listings, image: image?.absoluteString, choosingVersion: false)
+        Track(best: listing, listings: listings, image: image?.absoluteString, choosingVersion: false, chosen: true)
     }
 
     /// The same song with `more` copies than were known, after its own.
     func with(copies more: [Listing]) -> Track {
-        Track(best: best, listings: listings + more, image: image?.absoluteString, choosingVersion: false)
+        Track(best: best, listings: listings + more, image: image?.absoluteString, choosingVersion: false, chosen: chosen)
     }
 
     /// Same song, whichever copy plays: the same set of listings. Every visible row asks this on every change of the
@@ -471,7 +473,7 @@ func formatTime(_ seconds: Double) -> String {
 nonisolated struct GeniusNote: Codable, Hashable, Sendable {
     let fragment: String         // the song's words it is about, as Genius quotes them
     let text: String
-    let verified: Bool           // written or confirmed by the artist
+    let verified: Bool           // by an account Genius has verified
 }
 
 nonisolated struct GeniusAbout: Codable, Hashable, Sendable {

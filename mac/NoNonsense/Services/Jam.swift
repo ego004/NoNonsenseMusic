@@ -99,8 +99,11 @@ private nonisolated struct JamCommand: Encodable, Sendable {
     var toIndex: Int? = nil
     /// only_host_plays, only_host_controls: the setting's new value
     var on: Bool? = nil
+    /// add: the songs after the first are the rest of the list it was played from; what people ask for plays before them
+    var restOfList: Bool? = nil
     enum CodingKeys: String, CodingKey {
         case type, seconds, listings, copies, placement, on; case entryID = "entry_id"; case toIndex = "to_index"
+        case restOfList = "rest_of_list"
     }
 }
 
@@ -382,15 +385,18 @@ final class JamSession {
     enum Placement: String { case end, next, now }
 
     /// Play (`.now`), Play Next (`.next`) and Add to Queue (`.end`) in a jam: one command each, placed by the server.
-    /// While the host controls the room, your Play and Play Next add to the end instead.
-    func add(_ tracks: [Track], _ asked: Placement = .end) {
-        guard !tracks.isEmpty else { return }
+    /// While the host controls the room, your Play and Play Next add to the end instead. `asList`: the first song plays and
+    /// the rest of its list goes on after what people ask for (at most 50); while the host controls the room, only the first.
+    func add(_ songs: [Track], _ asked: Placement = .end, asList: Bool = false) {
+        guard !songs.isEmpty else { return }
         let placement = canControl ? asked : .end
+        let tracks = Array(songs.prefix(asList && !canControl ? 1 : 50))
+        let goesOn = asList && tracks.count > 1
         guard send(JamCommand(type: "add", listings: tracks.map { $0.best.covered(by: $0.image?.absoluteString) }, copies: tracks.map { Self.otherCopies($0) },
-                              placement: placement.rawValue)) else { return }
-        let what = tracks.count == 1 ? "“\(tracks[0].title)”" : "\(tracks.count) songs"
+                              placement: placement.rawValue, restOfList: goesOn ? true : nil)) else { return }
+        let what = tracks.count == 1 || goesOn ? "“\(tracks[0].title)”" : "\(tracks.count) songs"
         let notice = switch placement {
-            case .now: "Playing \(what) in the jam"
+            case .now: "Playing \(what) in the jam" + (goesOn ? ", then the rest of the list" : "")
             case .next: "\(what) plays next in the jam"
             case .end: "Added \(what) to the jam"
         }

@@ -885,7 +885,7 @@ private struct AccountSettings: View {
                 } header: {
                     Text("Profile")
                 } footer: {
-                    Text("Friends see your photo beside your name. With the switch off they see neither the song you are playing nor the last one you played.")
+                    Text("Friends see your photo beside your name. With the switch off they see neither the song you are playing nor the last one you played. Jams then play nothing because you know it.")
                         .foregroundStyle(.secondary)
                 }
                 .fileImporter(isPresented: $choosingPicture, allowedContentTypes: [.image]) { result in

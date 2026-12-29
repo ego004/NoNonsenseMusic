@@ -462,6 +462,9 @@ struct SongListView: View {
     @State private var confirmingRemoveAll = false
     @State private var filter = ""
 
+    /// What the queue came from, as on the iPhone: Liked Songs and Downloads play whole (`PlayQueue.isList`).
+    private var source: String { switch item { case .liked: "liked"; case .downloads: "downloads"; default: "recent" } }
+
     private var tracks: [Track] {
         switch item {
         case .liked: library.liked
@@ -481,7 +484,7 @@ struct SongListView: View {
         List {
             header(tracks).pageRow(top: 20, bottom: 16)
             ForEach(Array(shown.enumerated()), id: \.element.id) { i, track in
-                SongRow(track: track, queue: shown, index: i).pageRow(top: 1, bottom: 1, inset: 24)
+                SongRow(track: track, queue: shown, index: i, source: filter.isEmpty ? source : nil).pageRow(top: 1, bottom: 1, inset: 24)
             }
         }
         .listStyle(.plain)
@@ -527,10 +530,10 @@ struct SongListView: View {
             }
             Spacer()
             if !tracks.isEmpty { FilterField(text: $filter) }
-            Button { player.playInOrder(tracks) } label: { Label("Play", systemImage: "play.fill") }
+            Button { player.playInOrder(tracks, source: source) } label: { Label("Play", systemImage: "play.fill") }
                 .compatGlassButton(prominent: true)
                 .disabled(tracks.isEmpty)
-            Button { player.shufflePlay(tracks) } label: { Label("Shuffle", systemImage: "shuffle") }
+            Button { player.shufflePlay(tracks, source: source) } label: { Label("Shuffle", systemImage: "shuffle") }
                 .compatGlassButton()
                 .disabled(tracks.isEmpty)
             if item != .downloads { DownloadAllButton(tracks: tracks, name: item.title) }

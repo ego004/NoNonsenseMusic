@@ -23,7 +23,7 @@ struct LyricsPanel: View {
         let found: Lyrics? = if case .found(let lyrics) = state, !lyrics.lines.isEmpty { lyrics } else { nil }
         let byLine = found.flatMap { notes?.byLine($0.lines) } ?? [:]
 
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
             // with Translate on, the language menu says "Already in English" when there is nothing to translate into it, so
             // another language is one pick away
             header(canTranslate: found != nil, already: store.alreadyIn.contains(key), notes: notes)
@@ -32,8 +32,6 @@ struct LyricsPanel: View {
                     Text("Couldn't translate these lyrics").font(.caption).opacity(0.6)
                     Button("Try Again") { store.retry(key, for: track, found.lines) }.font(.caption.weight(.semibold))
                 }
-            } else {
-                caption(state)
             }
             // the lyrics stay while their translation is on its way, and it comes in under each line
             content(state, byLine: byLine, translations: translating ? store.lines[key] : nil)
@@ -43,7 +41,7 @@ struct LyricsPanel: View {
         }
         .foregroundStyle(.white)
         .task(id: track.id) { if lyrics.state(for: track) == nil { lyrics.fetch(track) } }
-        .sheet(item: $openNote) { opened in NoteSheet(note: opened.note, url: notes?.url, play: opened.playFromHere) }
+        .sheet(item: $openNote) { opened in NoteSheet(opened: opened, url: notes?.url) }
         .sheet(isPresented: $aboutShown) { if let about = notes?.about { AboutSheet(about: about, url: notes?.url) } }
     }
 
@@ -72,19 +70,12 @@ struct LyricsPanel: View {
             }
             Spacer(minLength: 0)
             if let about = notes?.about, !about.isEmpty {
-                Button { aboutShown = true } label: { Image(systemName: "info.circle").font(.title3) }
+                Button { aboutShown = true } label: { Image(systemName: "info").pill(filled: false, round: true) }
                     .buttonStyle(.plain)
                     .accessibilityLabel("About this song")
             }
         }
         .frame(minHeight: 30)
-    }
-
-    /// Where the lyrics are from.
-    @ViewBuilder private func caption(_ state: LyricsStore.State?) -> some View {
-        if case .found(let found) = state, let source = found.sourceName {
-            Text(found.synced ? "from \(source)" : "from \(source), not synced").font(.caption).opacity(0.6).lineLimit(1)
-        }
     }
 
     /// The language translated into, by its own name ("English", "हिन्दी"): the one chosen, else this device's.
@@ -128,9 +119,15 @@ struct LyricsPanel: View {
 
     private func openNoteAt(_ index: Int, _ found: Lyrics, _ byLine: [Int: GeniusNote]) {
         guard let note = byLine[index] else { return }
+        // the lines round the tapped one that the note is about, in these lyrics' words: Genius breaks its lines elsewhere,
+        // which showed a line's last word alone on the next one (29 Dec)
+        var first = index, last = index
+        while byLine[first - 1] == note { first -= 1 }
+        while byLine[last + 1] == note { last += 1 }
         // timed lyrics: the note's own card offers Play from Here, since a tap on a noted line opens the note
-        let from = found.lines[safe: index]?.startMs.map { Double($0) / 1000 }
-        openNote = OpenNote(line: index, note: note, playFromHere: from.map { time in { player.seek(to: time); openNote = nil } })
+        let from = found.lines[safe: first]?.startMs.map { Double($0) / 1000 }
+        openNote = OpenNote(line: index, words: found.lines[first...last].map(\.text).joined(separator: "\n"), note: note,
+                            playFromHere: from.map { time in { player.play(from: time); openNote = nil } })
     }
 
     private func message(_ text: String) -> some View {
@@ -138,9 +135,10 @@ struct LyricsPanel: View {
     }
 }
 
-/// A Genius note a tap opened: the line it is about, and (timed lyrics) a way to play from there.
+/// A Genius note a tap opened: the lyrics it is about, and (timed lyrics) a way to play from there.
 private struct OpenNote: Identifiable {
     let line: Int
+    let words: String
     let note: GeniusNote
     let playFromHere: (() -> Void)?
     var id: Int { line }
@@ -150,11 +148,24 @@ private struct OpenNote: Identifiable {
 
 private extension View {
     /// A capsule button's face on the cover's dark gradient: filled white while on, a faint white ground while off.
-    func pill(filled: Bool) -> some View {
+    /// `round`: a single symbol, as a circle of the same height.
+    func pill(filled: Bool, round: Bool = false) -> some View {
         self.font(.footnote.weight(.semibold))
-            .padding(.horizontal, 12).padding(.vertical, 7)
+            .frame(width: round ? 18 : nil, height: 18)
+            .padding(.horizontal, round ? 7 : 12).padding(.vertical, 7)
             .background(filled ? Color.white : Color.white.opacity(0.18), in: Capsule())
             .foregroundStyle(filled ? Color.black.opacity(0.85) : Color.white)
+    }
+}
+
+/// Where the lyrics are from, after their last line, as Apple Music puts its credits. (It sat under Translate, 29 Dec.)
+private struct LyricsCredit: View {
+    let found: Lyrics
+
+    var body: some View {
+        if let source = found.sourceName {
+            Text("Lyrics from \(source)").font(.footnote).opacity(0.6).padding(.top, 12)
+        }
     }
 }
 
@@ -174,25 +185,30 @@ private struct TimedLines: View {
                 VStack(alignment: .leading, spacing: 18) {
                     ForEach(Array(found.lines.enumerated()), id: \.offset) { i, line in
                         let noted = byLine[i] != nil
-                        Button {
-                            if noted { openNote(i) } else if let ms = line.startMs { player.seek(to: Double(ms) / 1000) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(line.text.isEmpty ? "♪" : line.text)
-                                    .font(.title2.weight(.bold))
-                                    .underline(noted, pattern: .dot)
-                                if let translated = translations?[safe: i], !translated.isEmpty {
-                                    Text(translated).font(.body).opacity(0.85)
-                                }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(line.text.isEmpty ? "♪" : line.text)
+                                .font(.title2.weight(.bold))
+                                .underline(noted, pattern: .dot)
+                            if let translated = translations?[safe: i], !translated.isEmpty {
+                                Text(translated).font(.body).opacity(0.85)
                             }
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .opacity(i == current ? 1 : 0.35)
-                            .scaleEffect(i == current ? 1 : 0.96, anchor: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .opacity(i == current ? 1 : 0.35)
+                        .scaleEffect(i == current ? 1 : 0.96, anchor: .leading)
+                        .contentShape(Rectangle())
+                        // not a Button: inside a sheet, one still fires at the end of a slow scroll, which opened a note
+                        // or moved the song (29 Dec). A tap ends once the finger moves
+                        .onTapGesture {
+                            if noted { openNote(i) } else if let ms = line.startMs { player.play(from: Double(ms) / 1000) }
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint(noted ? "Opens a Genius note" : "Plays from here")
                         .id(i)
                     }
+                    LyricsCredit(found: found)
                 }
                 .padding(.vertical, 120)
             }
@@ -244,6 +260,7 @@ private struct PlainLines: View {
                         .onTapGesture { if noted { openNote(i) } }
                     }
                 }
+                LyricsCredit(found: found)
             }
             .padding(.vertical, 24)
         }
@@ -252,32 +269,24 @@ private struct PlainLines: View {
 
 // MARK: - Genius
 
+/// A note: the lyrics it is about and a way to play from there, then what is said about them.
 private struct NoteSheet: View {
-    let note: GeniusNote
+    let opened: OpenNote
     let url: String?
-    let play: (() -> Void)?
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("“\(note.fragment)”").font(.subheadline.italic()).foregroundStyle(.secondary)
-                    Text(note.text).textSelection(.enabled)
-                    GeniusCredit(url: url, verified: note.verified)
+        ReadingSheet(title: "Genius Note") {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(opened.words).font(.title3.bold()).lineLimit(4)
+                if let play = opened.playFromHere {
+                    Button(action: play) { Label("Play from Here", systemImage: "play.fill").font(.subheadline.weight(.semibold)) }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
             }
-            .navigationTitle("Genius Note")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                if let play { ToolbarItem(placement: .cancellationAction) { Button("Play from Here", action: play) } }
-            }
+            Text(opened.note.text).lineSpacing(3).textSelection(.enabled)
+            GeniusCredit(url: url, verified: opened.note.verified)
         }
-        .foregroundStyle(Color(.label))              // not the lyrics' white: this sheet's background is light
-        .presentationDetents([.medium, .large])
     }
 }
 
@@ -285,26 +294,14 @@ private struct NoteSheet: View {
 private struct AboutSheet: View {
     let about: GeniusAbout
     let url: String?
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let description = about.description { Text(description).textSelection(.enabled) }
-                    if !about.producedBy.isEmpty { fact("Produced by", about.producedBy.joined(separator: ", ")) }
-                    if !about.samples.isEmpty { fact("Samples", about.samples.joined(separator: "\n")) }
-                    GeniusCredit(url: url, verified: false)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
-            }
-            .navigationTitle("About This Song")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        ReadingSheet(title: "About This Song") {
+            if let description = about.description { Text(description).lineSpacing(3).textSelection(.enabled) }
+            if !about.producedBy.isEmpty { fact("Produced by", about.producedBy.joined(separator: ", ")) }
+            if !about.samples.isEmpty { fact("Samples", about.samples.joined(separator: "\n")) }
+            GeniusCredit(url: url, verified: false)
         }
-        .foregroundStyle(Color(.label))              // not the lyrics' white: this sheet's background is light
-        .presentationDetents([.medium, .large])
     }
 
     private func fact(_ title: String, _ value: String) -> some View {
@@ -315,13 +312,14 @@ private struct AboutSheet: View {
     }
 }
 
-/// "Genius", a link to the song's page there when there is one: the notes are theirs.
+/// "Genius", a link to the song's page there when there is one: the notes are theirs. "Genius Verified": by an account
+/// Genius has verified, the artist's or another's.
 private struct GeniusCredit: View {
     let url: String?
     let verified: Bool
 
     var body: some View {
-        let label = verified ? "Genius · Verified by the artist" : "Genius"
+        let label = verified ? "Genius Verified" : "Genius"
         if let url, let link = URL(string: url) {
             Link(label, destination: link).font(.caption)
         } else {

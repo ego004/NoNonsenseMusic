@@ -96,6 +96,9 @@ actor AudioCache {
 /// arrive (BoundedRangeLoader); a seek far past what has arrived is fetched on its own. Complete, it goes to the cache.
 actor AudioDownload {
     nonisolated let key: String
+    /// The link it was asked for by, which stays: the player goes on asking by it after a refused link was replaced, and by
+    /// the new one alone it was not found and the song fetched a second time (29 Dec).
+    nonisolated let asked: URL
     /// Where it is fetched from, which a refused link changes, and whether the fetch was given up on.
     nonisolated private let source: Mutex<(link: URL, failed: Bool)>
     nonisolated var link: URL { source.withLock { $0.link } }
@@ -117,6 +120,7 @@ actor AudioDownload {
 
     init(key: String, link: URL, caches: Bool = true, renew: @escaping @Sendable (String) async -> URL? = AudioDownload.newLink) {
         self.key = key
+        asked = link
         source = Mutex((link, false))
         self.caches = caches
         self.renew = renew
@@ -149,6 +153,14 @@ actor AudioDownload {
         guard let colon = key.firstIndex(of: ":"), Listing.isYouTube(String(key[..<colon])) else { return nil }
         return try? await YouTubeLookup.shared.audioURL(videoID: String(key[key.index(after: colon)...]), fresh: true)
     }
+
+    /// Posted when a fetch is over and was not cancelled: userInfo "key", and "refused", true when the source sent the start
+    /// of the song and then refused the rest, by a new link too. The player hears of it at once: it went on for the 16 s it
+    /// had, then stood silent (29 Dec: YouTube did this to 2 launches of 8, to every song of those launches).
+    nonisolated static let ended = Notification.Name("AudioDownload.ended")
+
+    /// The whole file's length, when it is known: the source says it before the song is in.
+    var knownLength: Int? { length }
 
     /// Returns once the whole song is in, or the fetch has stopped (failed or cancelled).
     func whole() async {
@@ -192,7 +204,7 @@ actor AudioDownload {
 
     private func run() async {
         var size = BoundedRangeLoader.firstRange
-        var retries = 0, renewed = false
+        var retries = 0, renewed = false, cutOff = false
         // the whole song's room at once, when its length is known: grown 1 MB at a time, the buffer was copied as it
         // doubled and could end up to twice the song
         if let length { data.reserveCapacity(length) }
@@ -221,6 +233,12 @@ actor AudioDownload {
                     source.withLock { $0.link = fresh }
                     continue
                 }
+                // the new link is refused as well: asking it again changes nothing
+                if refused, renewed {
+                    failure = error
+                    cutOff = from > 0
+                    break
+                }
                 // a dropped connection: the same piece again. At the start, or refused, only twice: another copy may answer
                 if retries < (from == 0 || refused ? 2 : Self.waits.count) {
                     try? await Task.sleep(for: .milliseconds(Self.waits[retries]))
@@ -240,6 +258,9 @@ actor AudioDownload {
             data = Data()
         }
         wake()
+        if !Task.isCancelled {
+            NotificationCenter.default.post(name: Self.ended, object: nil, userInfo: ["key": key, "refused": cutOff, "whole": failure == nil])
+        }
     }
 
     private func wake() {
@@ -250,6 +271,12 @@ actor AudioDownload {
 
     /// One bounded range: bytes `from` to `to`, both included. `total`: the whole file's length, from Content-Range.
     static func fetch(_ link: URL, from: Int, to: Int) async throws -> (data: Data, total: Int?) {
+        #if DEBUG
+        // YouTube refusing all but a song's start, as it does to some launches: for the tests
+        if from > 0, ProcessInfo.processInfo.environment["NN_YOUTUBE_CUTS_OFF"] != nil, link.host()?.contains("saavn") == false {
+            throw URLError(.badServerResponse)
+        }
+        #endif
         var request = URLRequest(url: link, timeoutInterval: 15)
         request.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
         let (data, response) = try await session.data(for: request)
@@ -272,7 +299,7 @@ actor AudioDownloads {
     func download(_ key: String, link: URL) async -> AudioDownload {
         // the same song by the same link: the one already fetching. One that failed is dropped: reusing it failed the
         // retry at once, with the same link (JioSaavn's never change)
-        if let i = recent.firstIndex(where: { $0.key == key && $0.link == link }) {
+        if let i = recent.firstIndex(where: { $0.key == key && ($0.asked == link || $0.link == link) }) {
             let known = recent.remove(at: i)
             if !known.hasFailed {
                 recent.append(known)
@@ -287,6 +314,9 @@ actor AudioDownloads {
         }
         return fresh
     }
+
+    /// The whole length in bytes of a song being fetched, or fetched lately; nil when it is not known.
+    func length(_ key: String) async -> Int? { await recent.last(where: { $0.key == key })?.knownLength }
 
     /// The player started this song: it keeps its fetch while others come and go.
     func play(_ key: String) { playing = key }

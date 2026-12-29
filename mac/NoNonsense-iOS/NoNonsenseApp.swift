@@ -72,6 +72,10 @@ private struct Gate: View {
         case .signedOut: SignInScreen()
         case .signedIn:
             MainTabs()
+                // a new account's recovery codes, once: they are the way back in, and were never shown here (29 Dec)
+                .sheet(isPresented: Binding(get: { account.codesToShow != nil }, set: { if !$0 { account.codesToShow = nil } })) {
+                    RecoveryCodesSheet(codes: account.codesToShow ?? [], username: account.user?.username ?? "")
+                }
                 // what you left, from the phone's own files: on screen before the server is asked
                 .task { await library.restoreSaved(); await player.restorePlace() }
                 .task {
@@ -112,7 +116,7 @@ private struct MainTabs: View {
         }
         .offersUpdates()
         .overlay { MessageLine() }
-        .sheet(isPresented: $player.showNowPlaying) { NowPlayingScreen().overlay { MessageLine(lift: 40) } }
+        .sheet(isPresented: $player.showNowPlaying) { NowPlayingScreen().overlay { MessageLine(edge: .top, inset: 28) } }
         // a shared playlist's link (PlaylistLink): it opens over the tabs when you may see it (public, or shared with you)
         .onOpenURL { url in
             guard let id = PlaylistLink.playlistID(in: url) else { return }
@@ -128,9 +132,9 @@ private struct MainTabs: View {
         .sheet(item: $linked) { playlist in
             NavigationStack {
                 PlaylistScreen(playlist: playlist)
-                    .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Done") { linked = nil } } }
+                    .sheetCloses { linked = nil }
             }
-            .overlay { MessageLine(lift: 40) }
+            .overlay { MessageLine(inset: 40) }
         }
     }
 }

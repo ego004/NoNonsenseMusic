@@ -795,8 +795,7 @@ struct TimedLyricsView: View {
         noteHover.cancel()
         openNote = nil
         guard lyrics.lines.indices.contains(index), let ms = lyrics.lines[index].startMs else { return }
-        player.seek(to: Double(ms) / 1000)
-        if !player.isPlaying { player.togglePlayPause() }
+        player.play(from: Double(ms) / 1000)
     }
 }
 
@@ -1573,7 +1572,7 @@ private struct GeniusCredit: View {
     let verified: Bool
 
     var body: some View {
-        let label = verified ? "Genius · Verified by the artist" : "Genius"
+        let label = verified ? "Genius Verified" : "Genius"
         if let url, let link = URL(string: url) {
             Link(label, destination: link).textStyle(.caption)
         } else {

@@ -6,8 +6,10 @@ import SwiftUI
 struct MessageLine: View {
     @Environment(Player.self) private var player
     @Environment(LibraryStore.self) private var library
-    /// How far above the bottom edge it floats: over the tab bar and the player, or over a sheet's controls.
-    var lift: CGFloat = 150
+    /// The edge it comes from, and how far inside it floats: above the tab bar and the player; on Now Playing from the top,
+    /// as its buttons are at the bottom (it lay over Lyrics, Jam and AirPlay for its six seconds, 29 Dec).
+    var edge = Edge.bottom
+    var inset: CGFloat = 150
 
     var body: some View {
         let problem = player.errorMessage
@@ -20,12 +22,12 @@ struct MessageLine: View {
                     .padding(.horizontal, 16).padding(.vertical, 12)
                     .compatGlass(in: Capsule())
                     .padding(.horizontal, 20)
-                    .padding(.bottom, lift)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .padding(edge == .top ? .top : .bottom, inset)
+                    .transition(.move(edge: edge).combined(with: .opacity))
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge == .top ? .top : .bottom)
         .allowsHitTesting(false)
         .animation(.snappy(duration: 0.3), value: message)
     }

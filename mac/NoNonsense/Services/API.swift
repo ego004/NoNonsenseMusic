@@ -77,13 +77,14 @@ enum API {
         init(_ listing: Listing) { source = listing.source; sourceID = listing.id }
     }
     private struct RadioBody: Encodable {
-        let seed: RadioRef; let exclude: [RadioRef]; let limit: Int
+        let seed: RadioRef; let exclude: [RadioRef]; let limit: Int; let left: Int
     }
     private nonisolated struct RadioReply: Decodable { let songs: [SearchSong] }
 
-    /// `POST /radio`: songs to go on with from `seed`, leaving out `exclude` and what you played lately.
-    static func radio(seed: Listing, exclude: [Listing], limit: Int = 20) async throws -> [SearchSong] {
-        let body = RadioBody(seed: RadioRef(seed), exclude: exclude.suffix(100).map(RadioRef.init), limit: limit)
+    /// `POST /radio`: songs to go on with from `seed`, leaving out `exclude` (the queue, whose artists they follow too). `left`:
+    /// how many you left in a row just now, when that is why it is asked.
+    static func radio(seed: Listing, exclude: [Listing], limit: Int = 20, left: Int = 0) async throws -> [SearchSong] {
+        let body = RadioBody(seed: RadioRef(seed), exclude: exclude.suffix(100).map(RadioRef.init), limit: limit, left: left)
         let reply: RadioReply = try await send("POST", path: "radio", body: body)
         return reply.songs
     }
@@ -92,7 +93,7 @@ enum API {
 
     static func home() async throws -> HomeShelves { try await get(baseURL.appending(path: "home")) }
 
-    /// Songs by artists new to you, the same all day.
+    /// Famous songs you have not heard, by your artists and ones around them, the same all day.
     static func discover() async throws -> [SearchSong] { try await get(baseURL.appending(path: "discover")) }
 
     /// One song you love, to press play on. A 404 means there is none yet.
@@ -122,6 +123,15 @@ enum API {
     static func copies(of known: [Listing]) async throws -> [Listing] {
         let reply: CopiesReply = try await send("POST", path: "copies", body: LibraryBody(listings: known))
         return reply.listings
+    }
+
+    private struct FoundBody: Encodable { let listings: [Listing]; let jiosaavn: [String] }
+
+    /// Which of the songs found on JioSaavn (JioSaavnLookup) are this recording; the server keeps them with the song. A
+    /// server older than this looks on every source instead: only JioSaavn's are taken.
+    static func copies(of known: [Listing], onJioSaavn ids: [String]) async throws -> [Listing] {
+        let reply: CopiesReply = try await send("POST", path: "copies", body: FoundBody(listings: known, jiosaavn: ids))
+        return reply.listings.filter { $0.source == "jiosaavn" }
     }
 
     private struct TranslateBody: Encodable { let title: String; let artists: [String]; let lines: [String]; let target: String }

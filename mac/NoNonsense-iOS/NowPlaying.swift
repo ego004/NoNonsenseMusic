@@ -345,17 +345,17 @@ private struct UpNextSheet: View {
                 .onMove { player.moveUpNext(fromOffsets: $0, toOffset: $1) }
                 .onDelete { $0.forEach { player.removeFromUpNext(at: $0) } }
             }
+            .contentMargins(.top, 8, for: .scrollContent)
+            .fadesAtBottom()
             .overlay { if player.upNext.isEmpty { ContentUnavailableView("Nothing up next", systemImage: "list.bullet") } }
             .navigationTitle("Up Next")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { EditButton() }
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-            }
+            .toolbar { if !player.upNext.isEmpty { ToolbarItem(placement: .topBarLeading) { EditButton() } } }
+            .sheetCloses { dismiss() }
         }
         // presented from Now Playing, whose white text would otherwise carry in and vanish on the sheet's light background
         .foregroundStyle(Color(.label))     // an explicit colour: .primary would derive from the white
-        .presentationDetents([.medium, .large])
+        .listSheet()
     }
 }
 

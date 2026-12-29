@@ -78,12 +78,19 @@ final class Player {
     @ObservationIgnored private var controlStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var stallObserver: NSObjectProtocol?
+    @ObservationIgnored private var fetchObserver: NSObjectProtocol?
     @ObservationIgnored private var cacheObserver: NSObjectProtocol?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var keyMonitor: Any?
     /// The copies of this song already tried: a failed copy is not tried again.
     @ObservationIgnored private var tried: Set<String> = []
     @ObservationIgnored private var failuresInARow = 0     // with repeat on, a queue where nothing plays must stop somewhere
+    /// YouTube sent the start of the last song asked of it and refused the rest (AudioDownload.ended). It then does so to
+    /// every song until the app starts again, so its other copies are passed over. Over once a whole song of its comes in.
+    @ObservationIgnored private var youTubeCutsOff = false
+    /// The copy that was cut off and is being replaced: heard of once, not again while the search for another is on.
+    @ObservationIgnored private var cutOffCopy: String?
+    private static let cutOffReason = "YouTube isn't sending whole songs right now."
     /// Which way the queue is being walked: -1 after ⏮, else 1. A song that will not load is passed in the same direction
     /// (it went forward whichever way you were going, so ⏮ onto a failing song jumped forward again, 29 Oct).
     @ObservationIgnored private var heading = 1
@@ -119,6 +126,11 @@ final class Player {
                                                                object: nil, queue: .main) { [weak self] note in
             let item = note.object as? AVPlayerItem
             MainActor.assumeIsolated { self?.ranDry(item) }
+        }
+        fetchObserver = NotificationCenter.default.addObserver(forName: AudioDownload.ended, object: nil, queue: .main) { [weak self] note in
+            guard let key = note.userInfo?["key"] as? String, let whole = note.userInfo?["whole"] as? Bool,
+                  let refused = note.userInfo?["refused"] as? Bool else { return }
+            MainActor.assumeIsolated { self?.fetchEnded(key, whole: whole, refused: refused) }
         }
         // the next song's file just came in: it can wait behind this one now (gapless)
         cacheObserver = NotificationCenter.default.addObserver(forName: AudioCache.stored, object: nil, queue: .main) { [weak self] _ in
@@ -160,7 +172,13 @@ final class Player {
     func play(_ tracks: [Track], startAt i: Int = 0, keys: [String]? = nil, source: String? = nil) {
         guard tracks.indices.contains(i) else { return }
         choices += 1
-        if let jam { jam.add([tracks[i]], .now); return }   // in a jam: this song plays for the room at once, not the list
+        if let jam {
+            // in a jam: this song plays for the room at once. In a list the rest of it goes on after it, round to the songs
+            // above; a song of a search or a shelf comes alone
+            let rest = PlayQueue.isList(source) ? Array(tracks[(i + 1)...] + tracks[..<i]) : []
+            jam.add([tracks[i]] + (shufflePreferred ? rest.shuffled() : rest), .now, asList: !rest.isEmpty)
+            return
+        }
         reportSkipIfNeeded()
         heading = 1
         radioAskedAfter = nil                             // a new queue: Autoplay may ask for it, whatever came before
@@ -170,7 +188,7 @@ final class Player {
 
     /// The Play button on a list: in your order (shuffle off), from the first song.
     func playInOrder(_ tracks: [Track], keys: [String]? = nil, source: String? = nil) {
-        if let jam { jam.add(Array(tracks.prefix(50)), .now); return }   // a list's Play in a jam: the list plays for the room
+        if let jam { jam.add(tracks, .now, asList: true); return }   // a list's Play in a jam: the list plays for the room
         setShufflePreference(false)
         play(tracks, startAt: 0, keys: keys, source: source)
     }
@@ -178,7 +196,7 @@ final class Player {
     /// The Shuffle button on a list: shuffle on, then a random song first and the rest spread out.
     func shufflePlay(_ tracks: [Track], keys: [String]? = nil, source: String? = nil) {
         guard !tracks.isEmpty else { return }
-        if let jam { jam.add(Array(tracks.shuffled().prefix(50)), .now); return }
+        if let jam { jam.add(tracks.shuffled(), .now, asList: true); return }
         setShufflePreference(true)
         play(tracks, startAt: Int.random(in: tracks.indices), keys: keys, source: source)
     }
@@ -244,21 +262,39 @@ final class Player {
         if order.source == source { announceNext() }
     }
 
-    /// Tells the Prefetcher the next 5 songs in play order (round again with repeat on), as the copies that will play.
+    @ObservationIgnored private var readying = 0           // the newest announceNext: an older one, waiting for JioSaavn, stops
+
+    /// Tells the Prefetcher the next two songs in play order (round again with repeat on), as the copies that will play.
     private func announceNext() {
         // the next two songs that will stream (a downloaded one plays from its file: nothing to make ready)
-        var probe = order, next: [Listing] = [], steps = 0
+        readying += 1
         if let room = jam?.state {
-            next = Array(room.queue.prefix(2).map(\.listing))      // in a jam the room's queue is what plays next
+            // in a jam the room's queue is what plays next
+            Prefetcher.shared.queueChanged(Array(room.queue.prefix(2).map(\.listing)), playing: playingListing)
         } else {
+            var probe = order, next: [Track] = [], steps = 0
             while next.count < 2, steps < 10, let n = probe.indexAfterNext(), n != order.index {
                 let track = probe.tracks[n]
-                if downloads.file(for: track) == nil { next.append(track.best) }
+                if downloads.file(for: track) == nil { next.append(track) }
                 probe.move(to: n)
                 steps += 1
             }
+            // a song known only on YouTube is looked for on JioSaavn first: made ready before that, it was fetched from both
+            let unknown = next.filter { track in
+                Self.jioSaavnFirst && !track.chosen && onJioSaavn[track.id] == nil && !track.listings.contains { $0.source == "jiosaavn" }
+            }
+            if unknown.isEmpty {
+                Prefetcher.shared.queueChanged(next.map(copyToStart), playing: playingListing)
+            } else {
+                let mine = readying
+                Task {
+                    for track in unknown { _ = await lookOnJioSaavn(track) }
+                    guard mine == readying else { return }
+                    Prefetcher.shared.queueChanged(next.map(copyToStart), playing: playingListing)
+                    queueNext()
+                }
+            }
         }
-        Prefetcher.shared.queueChanged(next, playing: playingListing)
         refillIfNeeded()
         queueNext()
         keepPlace()                                               // an edit to the queue, paused too
@@ -275,12 +311,29 @@ final class Player {
     /// is not asked again and again.
     @ObservationIgnored private var radioAskedAfter: String?
     @ObservationIgnored private var radioAsking = false
+    /// Autoplay's songs you skipped within 20 s, one after another. Two, and what it had lined up is not what you want.
+    @ObservationIgnored private var autoplayLeft = 0
+
+    /// ⏭ pressed: counts Autoplay's songs left at once, and after two gives up the ones it had lined up.
+    private func noteLeft() {
+        guard let entry = order.entries.indices.contains(order.index) ? order.entries[order.index] : nil, entry.autoplay,
+              livePosition < 20 else { autoplayLeft = 0; return }
+        autoplayLeft += 1
+    }
 
     /// Asks the server's radio (POST /radio) for songs like the last one you chose. Not in a jam (the room decides), not
-    /// with repeat on (the queue never runs out).
+    /// with repeat on (the queue never runs out). A list played from its middle goes round to its first songs before that.
     private func refillIfNeeded() {
-        guard Self.autoplay, jam == nil, order.repeatMode == .off, upNext.count <= 2, let last = queue.last,
-              radioAskedAfter != last.best.key, !radioAsking else { return }
+        guard Self.autoplay, jam == nil, order.repeatMode == .off else { return }
+        let left = autoplayLeft
+        if left >= 2 {
+            autoplayLeft = 0
+            order.dropAutoplay()
+            radioAskedAfter = nil
+            publish()
+        }
+        guard upNext.count <= 2, let last = queue.last, radioAskedAfter != last.best.key, !radioAsking else { return }
+        if order.goRound() { announceNext(); publish(); return }
         // every refill asks for the station of the last song you chose, which the server reads on past the songs it
         // gave. Seeded from the one before's last song, refills drifted: 98% of a first refill was the chosen song's
         // station, then 32%, 14%, 13% (Do I Wanna Know? to Fifth Harmony in three, 17 Oct). A video of the song first:
@@ -294,7 +347,7 @@ final class Player {
         let exclude = queue.flatMap(\.listings).filter { seen.insert($0.key).inserted }
         radioAsking = true
         Task {
-            let songs = try? await API.radio(seed: seed, exclude: exclude)
+            let songs = try? await API.radio(seed: seed, exclude: exclude, left: left)
             radioAsking = false
             // another song was played meanwhile: the answer is not for its queue, and this request kept that queue from
             // asking, so it is asked for now (its Up Next stayed empty, and the music stopped after it)
@@ -352,6 +405,7 @@ final class Player {
         guard current != nil else { return }
         nextPresses += 1
         let after = order.indexAfterNext()
+        noteLeft()
         if after != nil { reportSkipIfNeeded() }          // ⏭ on the last song ends the queue; nothing was skipped
         heading = 1
         go(to: after)
@@ -446,6 +500,13 @@ final class Player {
         if let plan = endPlan, seconds >= plan.at { moveEnd(of: plan.item) }     // a boundary is only crossed by playing
         publish()
     }
+
+    /// From a line of the lyrics, or a note's "Play from Here": a paused song plays too.
+    func play(from seconds: Double) {
+        seek(to: seconds)
+        if !isPlaying { togglePlayPause() }
+    }
+
     /// Counts every seek. `position` alone can miss one: ⏮ in the middle of a song seeks to 0, and `position` may
     /// still be 0 from the song's start (it changes only on events), so nothing would change. Lyrics follow this.
     private(set) var seeks = 0
@@ -587,11 +648,75 @@ final class Player {
         freshRetried = []
         askedForCopies = false
         networkTries = 0
-        let first = downloads.file(for: track)?.listing ?? track.best   // a downloaded copy plays from the file
+        let first = downloads.file(for: track)?.listing ?? copyToStart(track)   // a downloaded copy plays from the file
         tried = [first.key]
         load(first)
         playReported = false                                      // reported when it is ready to play (statusChanged)
         announceNext()
+        findOnJioSaavn(track)
+    }
+
+    /// The copy a song starts with: its best; for one known only on YouTube, JioSaavn's when it was found there in the same
+    /// version. While YouTube is cutting songs off, any other source's. One already kept on this device plays whole.
+    private func copyToStart(_ track: Track) -> Listing {
+        let best = track.best
+        guard jam == nil, Listing.isYouTube(best.source), !track.chosen,
+              !FileManager.default.fileExists(atPath: AudioCache.shared.path(for: best.key).path) else { return best }
+        if Self.jioSaavnFirst, let found = onJioSaavn[track.id]?.first(where: {
+            $0.explicit == nil || best.explicit == nil || $0.explicit == best.explicit
+        }) { return found }
+        return worthAsking(best) ? best : track.listings.first(where: worthAsking) ?? best
+    }
+
+    /// JioSaavn's copies come first, unless Settings › Playback › Preferred Source says YouTube.
+    private static var jioSaavnFirst: Bool { Track.preferredSource == nil || Track.preferredSource == "jiosaavn" }
+
+    /// What JioSaavn has of the songs asked about, by Track.id ([] when it has none), and the asking still going on.
+    @ObservationIgnored private var onJioSaavn: [String: [Listing]] = [:]
+    @ObservationIgnored private var askingJioSaavn: [String: Task<[Listing]?, Never>] = [:]
+
+    /// A song's copies on JioSaavn, looked for from here (JioSaavnLookup) once a run. None for a song that has one already.
+    private func lookOnJioSaavn(_ track: Track) async -> [Listing] {
+        guard !track.listings.contains(where: { $0.source == "jiosaavn" }) else { return [] }
+        if let known = onJioSaavn[track.id] { return known }
+        let asking = askingJioSaavn[track.id] ?? Task {
+            guard let ids = try? await JioSaavnLookup.ids(title: track.title, artist: track.artists.first) else { return nil }
+            return ids.isEmpty ? [] : try? await API.copies(of: track.listings, onJioSaavn: ids)
+        }
+        askingJioSaavn[track.id] = asking
+        let found = await asking.value
+        askingJioSaavn[track.id] = nil
+        if let found { onJioSaavn[track.id] = found }              // no answer: asked again the next time
+        return found ?? []
+    }
+
+    /// The song that just started, and has only YouTube's copies: JioSaavn's join them. It plays on as it is; they are there
+    /// at once if YouTube cuts it off, in the source menu, and first the next time.
+    private func findOnJioSaavn(_ track: Track) {
+        guard jam == nil, Self.jioSaavnFirst else { return }
+        Task {
+            let found = await lookOnJioSaavn(track).filter { copy in !(current?.listings.contains { $0.key == copy.key } ?? true) }
+            if !found.isEmpty, current?.id == track.id { order.addCopies(found) }
+        }
+    }
+
+    private func worthAsking(_ copy: Listing) -> Bool { !(youTubeCutsOff && Listing.isYouTube(copy.source)) }
+
+    /// A song's fetch is over. Refused after its start, the song playing goes to another copy now, or says why it cannot,
+    /// instead of playing the seconds it has and standing silent. Paused, it waits: nothing starts by itself.
+    private func fetchEnded(_ key: String, whole: Bool, refused: Bool) {
+        let youtube = Listing.isYouTube(String(key.prefix { $0 != ":" }))
+        if whole {
+            if youtube { youTubeCutsOff = false }
+            if key == playingListing?.key { failuresInARow = 0 }
+            return
+        }
+        guard refused, youtube else { return }
+        youTubeCutsOff = true
+        guard isPlaying, !playingFile, let playing = playingListing, playing.key == key, cutOffCopy != key, let track = current else { return }
+        cutOffCopy = key
+        StartTiming.cutOff(title: playing.title, listing: playing, at: livePosition)
+        copyFailed(playing, of: track)
     }
 
     /// Whether this song's "play" has been reported (once, when it first becomes ready).
@@ -611,6 +736,7 @@ final class Player {
         audioLength = nil                                         // the listed length, until this copy says its own
         isBuffering = true                                        // the spinner, until audio arrives
         playingListing = listing
+        cutOffCopy = nil
         loads += 1
         if start { isPlaying = true }
         StartTiming.shared.began(title: listing.title, listing: listing)
@@ -723,10 +849,13 @@ final class Player {
         resolving = true
         refreshBuffering()
         Task {
-            var more: [Listing] = []
-            do { more = try await API.copies(of: track.listings) } catch {
-                guard mine == loads else { return }
-                if error is URLError { askedForCopies = false; if at > 1 { resumeAt = at }; waitForNetwork(); return }
+            var more = await lookOnJioSaavn(track).filter { !tried.contains($0.key) }
+            guard mine == loads else { return }
+            if more.isEmpty {
+                do { more = try await API.copies(of: track.listings).filter(worthAsking) } catch {
+                    guard mine == loads else { return }
+                    if error is URLError { askedForCopies = false; if at > 1 { resumeAt = at }; waitForNetwork(); return }
+                }
             }
             guard mine == loads else { return }
             resolving = false
@@ -875,7 +1004,7 @@ final class Player {
     private func measureQuality(of item: AVPlayerItem) {
         Task {
             guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first,
-                  let rate = try? await track.load(.estimatedDataRate), rate > 0,
+                  var rate = try? await track.load(.estimatedDataRate), rate > 0,
                   let format = try? await track.load(.formatDescriptions).first else { return }
             let codec = switch CMFormatDescriptionGetMediaSubType(format) {
             case kAudioFormatMPEG4AAC: "AAC"
@@ -884,6 +1013,12 @@ final class Player {
             case kAudioFormatFLAC: "FLAC"
             case kAudioFormatAppleLossless: "Lossless"
             default: "Audio"
+            }
+            // a song still coming in: AVPlayer reads the rate from what is there so far when the file is in fragments, as
+            // YouTube's are ("AAC 9 kbps" for 129, 29 Dec). The whole file's size is known from the start
+            if (item.asset as? AVURLAsset)?.url.isFileURL == false, let key = playingListing?.key,
+               let bytes = await AudioDownloads.shared.length(key), item.duration.seconds.isFinite, item.duration.seconds > 0 {
+                rate = Float(Double(bytes) * 8 / item.duration.seconds)
             }
             guard item === player.currentItem else { return }          // another song since
             guard let kbps = Self.trustedKbps(Double(rate) / 1000, header: item.duration.seconds, listed: Double(playingListing?.duration ?? 0))
@@ -913,7 +1048,7 @@ final class Player {
     private func nextSong() -> (index: Int, listing: Listing)? {
         guard jam == nil, let i = order.indexAfterEnd(), i != order.index, order.tracks.indices.contains(i) else { return nil }
         let track = order.tracks[i]
-        return (i, downloads.file(for: track)?.listing ?? track.best)
+        return (i, downloads.file(for: track)?.listing ?? copyToStart(track))
     }
 
     /// The next song's file, if it is on this Mac (Downloads or the cache).
@@ -1189,7 +1324,9 @@ final class Player {
         refreshBuffering()
         if status == .readyToPlay {
             StartTiming.shared.ready()
-            failuresInARow = 0                                    // this song loads: the run of failures is over
+            // this song loads: the run of failures is over. Not yet for one YouTube may cut off after its start: each of
+            // those loads, so the run went on through the whole queue. That one counts when it is all in (fetchEnded)
+            if playingListing.map(worthAsking) ?? true || (loaded.asset as? AVURLAsset)?.url.isFileURL == true { failuresInARow = 0 }
             if queued == nil { queueNext() }
             // "play" once it can sound: songs that never loaded no longer count as played, nor show in Recently Played
             if !playReported, let track = current { playReported = true; report("play", track, at: 0) }
@@ -1227,7 +1364,8 @@ final class Player {
         let at = livePosition
         Task { await AudioCache.shared.remove(failed.key) }        // a cached file that would not play is fetched again
         // another copy exists: switch to it at once, then say why the first one failed
-        if let next = track.listings.first(where: { !tried.contains($0.key) }) {
+        let cutOff = youtube && youTubeCutsOff
+        if let next = track.listings.first(where: { !tried.contains($0.key) && worthAsking($0) }) {
             tried.insert(next.key)
             load(next, start: isPlaying)
             if at > 1 { resumeAt = at }
@@ -1237,13 +1375,13 @@ final class Player {
                 guard current?.id == track.id else { return }                 // you have moved on: say nothing
                 // "another JioSaavn copy" when both are on one source: "the JioSaavn copy" read as a contradiction (6 Oct)
                 let which = next.source == failed.source ? "another \(next.sourceName) copy" : "the \(next.sourceName) copy"
-                show("\(Self.reason(answer, failed)) Playing \(which).", seconds: 6)
+                show("\(cutOff ? Self.cutOffReason : Self.reason(answer, failed)) Playing \(which).", seconds: 6)
             }
             return
         }
 
         // the only copy: ask for a fresh URL first; play it if one comes back, otherwise say why not
-        if track.listings.count == 1, !freshRetried.contains(failed.key) {
+        if track.listings.count == 1, !cutOff, !freshRetried.contains(failed.key) {
             freshRetried.insert(failed.key)
             isBuffering = isPlaying                               // paused: no spinner while it asks
             Task {
@@ -1267,11 +1405,13 @@ final class Player {
         }
 
         if !youtube { Task { await API.refresh(failed) } }                        // still fix the server's cache for next time
-        findCopies(of: track, from: at, because: nil)
+        findCopies(of: track, from: at, because: cutOff ? Self.cutOffReason : nil)
     }
 
-    private func giveUp(_ track: Track, because reason: String?) {
+    private func giveUp(_ track: Track, because given: String?) {
         isBuffering = false
+        // YouTube cut it off and the copy tried after that failed too: the cut is still why
+        let reason = given ?? (youTubeCutsOff && track.listings.contains { Listing.isYouTube($0.source) } ? Self.cutOffReason : nil)
         // in a jam a copy failing is this Mac's alone: the room plays on, and this Mac waits for the next song
         // (docs/jam.md). A skip here moved the room on for everyone: a member's failure until 12 Oct, the host's until 17 Oct
         if jam != nil {

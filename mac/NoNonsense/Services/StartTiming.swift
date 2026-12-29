@@ -48,6 +48,13 @@ final class StartTiming {
         record(done, outcome: "failed: " + why, audio: nil)
     }
 
+    /// A song that had started and whose source then refused the rest: the starts alone looked healthy (29 Dec).
+    static func cutOff(title: String, listing: Listing, at second: Double) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        append("\(formatter.string(from: Date()))  cut off  stream  \(listing.source)  refused past its start, at \(String(format: "%.1f s", second))  “\(title)” (\(listing.id))")
+    }
+
     private func record(_ a: Attempt, outcome: String, audio: Date?) {
         let line = Self.line(at: Date(), title: a.title, source: a.source, copy: a.copy, how: a.how, outcome: outcome,
                              link: a.link.map { $0.timeIntervalSince(a.began) }, ready: a.ready.map { $0.timeIntervalSince(a.began) },

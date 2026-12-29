@@ -44,6 +44,15 @@ struct PlayQueue {
     /// Where it came from, for "From “Gym”" in Now Playing and Discord. Unlike `source`, a change by hand keeps it:
     /// a reordered queue still came from Gym (the label used to vanish at the first drag: audit, 7 Oct).
     private(set) var origin: String?
+    /// The songs above the one you tapped in a list, not played yet, by key: they come after its last one (`goRound`).
+    private(set) var above: Set<String> = []
+
+    /// Whether a queue from `source` is a list you put on, which plays whole: a playlist, an album, Liked Songs, Downloads.
+    /// Not an artist's top songs, a search or Recently Played.
+    static func isList(_ source: String?) -> Bool {
+        guard let source else { return false }
+        return ["playlist:", "album:"].contains { source.hasPrefix($0) } || ["liked", "downloads"].contains(source)
+    }
 
     var tracks: [Track] { entries.map(\.track) }
     var current: Track? { entries.indices.contains(index) ? entries[index].track : nil }
@@ -65,6 +74,7 @@ struct PlayQueue {
         self.source = source
         origin = source
         isShuffled = false
+        above = !shuffled && Self.isList(source) ? Set(entries[..<index].map(\.key)) : []
         if shuffled {
             // a new queue with shuffle on: the song you picked first, then EVERY other song shuffled
             // (also the ones above it in the list), as in Apple Music
@@ -124,7 +134,38 @@ struct PlayQueue {
     }
 
     mutating func move(to i: Int) {
-        if entries.indices.contains(i) { index = i }
+        guard entries.indices.contains(i) else { return }
+        index = i
+        above.subtract(entries[i...].map(\.key))          // gone back to: it and the ones after it play from here
+    }
+
+    /// The list is running out: the songs above the one you started it from come next, so a playlist plays whole before
+    /// Autoplay adds anything. False when there are none.
+    mutating func goRound() -> Bool {
+        let back = entries.filter { above.contains($0.key) }
+        above = []
+        guard !back.isEmpty, let playing = currentKey else { return false }
+        let moving = Set(back.map(\.key))
+        entries.removeAll { moving.contains($0.key) }
+        index = entries.firstIndex { $0.key == playing } ?? 0
+        let last = entries.map(\.n).max() ?? 0
+        for (i, entry) in (isShuffled ? back.shuffled() : back).enumerated() {
+            var entry = entry
+            entry.n = last + Double(i + 1)
+            entries.append(entry)
+        }
+        source = nil                                          // an edit to the list now would put them back above
+        return true
+    }
+
+    /// Autoplay's songs still to come, all but the next: you left the last ones, so others are asked for.
+    mutating func dropAutoplay() {
+        var next = true
+        entries = entries.enumerated().filter { i, entry in
+            guard i > index, entry.autoplay else { return true }
+            defer { next = false }
+            return next
+        }.map(\.element)
     }
 
     /// "Play Next": right after the current song, both now and in the order you chose (so it stays next to it
@@ -207,25 +248,27 @@ struct PlayQueue {
         struct Song: Codable, Sendable {
             let best: Listing, listings: [Listing], image: String?
             let n: Double, key: String, queued: Bool, atEnd: Bool, autoplay: Bool
+            let chosen: Bool?                 // nil: saved by a version before 0.8.1
         }
         let songs: [Song], index: Int, shuffled: Bool, source: String?, origin: String?
+        let above: Set<String>?               // nil: saved by a version before 0.8.1
     }
 
     var saved: Saved {
         Saved(songs: entries.map { e in
             Saved.Song(best: e.track.best, listings: e.track.listings, image: e.track.image?.absoluteString,
-                       n: e.n, key: e.key, queued: e.queued, atEnd: e.atEnd, autoplay: e.autoplay)
-        }, index: index, shuffled: isShuffled, source: source, origin: origin)
+                       n: e.n, key: e.key, queued: e.queued, atEnd: e.atEnd, autoplay: e.autoplay, chosen: e.track.chosen)
+        }, index: index, shuffled: isShuffled, source: source, origin: origin, above: above)
     }
 
     /// The queue as it was, each song playing the same copy. Repeat is a setting of its own, so it stays.
     mutating func restore(_ saved: Saved) {
         entries = saved.songs.map { s in
-            Entry(track: Track(best: s.best, listings: s.listings, image: s.image, choosingVersion: false),
+            Entry(track: Track(best: s.best, listings: s.listings, image: s.image, choosingVersion: false, chosen: s.chosen ?? false),
                   n: s.n, key: s.key, queued: s.queued, atEnd: s.atEnd, autoplay: s.autoplay)
         }
         index = entries.indices.contains(saved.index) ? saved.index : 0
-        (isShuffled, source, origin) = (saved.shuffled, saved.source, saved.origin)
+        (isShuffled, source, origin, above) = (saved.shuffled, saved.source, saved.origin, saved.above ?? [])
     }
 
     /// After a change by hand the queue is yours: the playlist it came from no longer reorders it (a sync would

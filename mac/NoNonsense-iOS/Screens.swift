@@ -484,6 +484,9 @@ struct SongsScreen: View {
     let title: String
     let tracks: [Track]
     var source: String? = nil
+    /// A playlist's item ids: without them an edit to the playlist, or only opening it again, put the playing song in the
+    /// queue a second time (the queue could not tell which of its entries the playlist's rows were).
+    var keys: [String]? = nil
     var cover: URL? = nil
     var symbol = "music.note.list"
     /// What to say when there are no songs yet (and how to add some), under the header.
@@ -508,7 +511,7 @@ struct SongsScreen: View {
             Section {
                 ForEach(Array(tracks.enumerated()), id: \.offset) { i, track in
                     TrackRow(track: track, remove: remove.map { remove in { remove(i) } }) {
-                        player.play(tracks, startAt: i, source: source)
+                        player.play(tracks, startAt: i, keys: keys, source: source)
                     }
                 }
                 .onMove(perform: move)
@@ -529,11 +532,11 @@ struct SongsScreen: View {
             if !tracks.isEmpty {
                 CompatGlassGroup(spacing: 12) {
                     HStack(spacing: 12) {
-                        Button { player.playInOrder(tracks, source: source) } label: {
+                        Button { player.playInOrder(tracks, keys: keys, source: source) } label: {
                             Label("Play", systemImage: "play.fill").foregroundStyle(.white).frame(maxWidth: .infinity)    // white: the icon took the tint, blue on blue
                         }
                         .compatGlassButton(prominent: true)
-                        Button { player.shufflePlay(tracks, source: source) } label: {
+                        Button { player.shufflePlay(tracks, keys: keys, source: source) } label: {
                             Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity)
                         }
                         .compatGlassButton()
@@ -562,7 +565,7 @@ struct PlaylistScreen: View {
     var body: some View {
         let detail = library.details[playlist.id]
         let tracks = detail?.items.map { Track($0.song) } ?? []
-        SongsScreen(title: playlist.name, tracks: tracks, source: "playlist:\(playlist.id.uuidString)",
+        SongsScreen(title: playlist.name, tracks: tracks, source: "playlist:\(playlist.id.uuidString)", keys: detail?.keys,
                     cover: playlist.thumbnail.flatMap(URL.init(string:)),
                     symbol: playlist.isAlbum ? "square.stack" : "music.note.list",
                     emptyHint: loaded ? (playlist.canEdit ? "No songs yet. Hold any song and choose Add to Playlist, or use Import in the ⋯ menu."

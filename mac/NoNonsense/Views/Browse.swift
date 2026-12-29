@@ -203,6 +203,7 @@ struct AlbumView: View {
         let tracks = album.songs.map(Track.init)
         let ref = AlbumRef(source: album.source, id: album.id, title: album.title, artists: album.artists, year: album.year,
                            image: album.image, songCount: album.songs.count)
+        let source = "album:\(ref.source):\(ref.id)"                    // plays whole (PlayQueue.isList)
         let pinned = library.pinned(ref)
         let minutes = tracks.reduce(0) { $0 + $1.duration } / 60
         return List {
@@ -219,7 +220,7 @@ struct AlbumView: View {
                     Text(Self.facts(year: album.year, songs: tracks.count, minutes: minutes))
                         .textStyle(.caption, weight: .semibold).foregroundStyle(.secondary).padding(.top, 6)
                     HStack(spacing: 10) {
-                        PlayShuffleButtons(tracks: tracks)
+                        PlayShuffleButtons(tracks: tracks, source: source)
                         Button {
                             pinning = true
                             Task {
@@ -246,7 +247,7 @@ struct AlbumView: View {
             .pageRow(top: 24, bottom: 22)
 
             ForEach(Array(tracks.enumerated()), id: \.element.id) { i, track in
-                SongRow(track: track, queue: tracks, index: i, number: i + 1).pageRow(top: 1, bottom: 1, inset: 24)
+                SongRow(track: track, queue: tracks, index: i, number: i + 1, source: source).pageRow(top: 1, bottom: 1, inset: 24)
             }
         }
         .listStyle(.plain)
@@ -291,13 +292,14 @@ struct AlbumView: View {
 /// Play and Shuffle, as on Liked Songs.
 struct PlayShuffleButtons: View {
     let tracks: [Track]
+    var source: String? = nil
     @Environment(Player.self) private var player
 
     var body: some View {
         HStack(spacing: 10) {
-            Button { player.playInOrder(tracks) } label: { Label("Play", systemImage: "play.fill") }
+            Button { player.playInOrder(tracks, source: source) } label: { Label("Play", systemImage: "play.fill") }
                 .compatGlassButton(prominent: true)
-            Button { player.shufflePlay(tracks) } label: { Label("Shuffle", systemImage: "shuffle") }
+            Button { player.shufflePlay(tracks, source: source) } label: { Label("Shuffle", systemImage: "shuffle") }
                 .compatGlassButton()
         }
         .controlSize(.large)

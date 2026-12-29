@@ -155,7 +155,7 @@ struct AccountDetailsSection: View {
             } header: {
                 Text("Profile")
             } footer: {
-                Text("Friends see your photo beside your name. With the switch off they see neither the song you are playing nor the last one you played.")
+                Text("Friends see your photo beside your name. With the switch off they see neither the song you are playing nor the last one you played. Jams then play nothing because you know it.")
             }
             .onChange(of: chosen) { _, item in
                 guard let item else { return }
@@ -180,8 +180,8 @@ struct AccountDetailsSection: View {
     }
 }
 
-/// The new codes, shown once: copy them somewhere safe. Each resets the password once.
-private struct RecoveryCodesSheet: View {
+/// Recovery codes, shown once: after sign-up (NoNonsenseApp), and when Settings › Account makes new ones.
+struct RecoveryCodesSheet: View {
     @Environment(\.dismiss) private var dismiss
     let codes: [String]
     let username: String
@@ -194,21 +194,22 @@ private struct RecoveryCodesSheet: View {
                     ForEach(codes, id: \.self) { code in
                         Text(code).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     }
-                } footer: {
-                    Text("Each code resets your password once. They are not shown again.")
+                } header: {
+                    Text("Save these now. If you forget your password, any one of them sets a new one, once. They aren't shown again.")
+                        .font(.subheadline).textCase(nil).padding(.bottom, 8)
+                }
+                Section {
+                    Button {
+                        UIPasteboard.general.string = "NoNonsenseMusic recovery codes for \(username)\n" + codes.joined(separator: "\n")
+                        copied = true
+                    } label: {
+                        Label(copied ? "Copied" : "Copy All", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
                 }
             }
             .navigationTitle("Recovery Codes")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(copied ? "Copied" : "Copy All") {
-                        UIPasteboard.general.string = "NoNonsenseMusic recovery codes for \(username)\n" + codes.joined(separator: "\n")
-                        copied = true
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
         .interactiveDismissDisabled()
     }

@@ -32,12 +32,13 @@ struct AddToPlaylistSheet: View {
         #else
         NavigationStack {
             list
+                .fadesAtBottom()
                 .navigationTitle("Add “\(track.title)”")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                .sheetCloses { dismiss() }
                 .newPlaylistAlert($creating, adding: track)
         }
-        .presentationDetents([.medium, .large])
+        .listSheet()
         #endif
     }
 

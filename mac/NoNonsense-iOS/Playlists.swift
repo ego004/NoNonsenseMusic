@@ -146,10 +146,11 @@ struct SharePlaylistSheet: View {
             }
             .navigationTitle(playlist.isOwner ? "Share “\(playlist.name)”" : "People on “\(playlist.name)”")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .sheetCloses { dismiss() }
+            .fadesAtBottom()
             .task { await loadMembers() }
         }
-        .presentationDetents([.medium, .large])
+        .listSheet()
     }
 
     @ViewBuilder private var invite: some View {
