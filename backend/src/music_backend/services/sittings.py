@@ -65,6 +65,40 @@ def sittings_of(plays: list[Play]) -> list[list[Play]]:
     return out
 
 
+async def current(conn: AsyncConnection, user_id) -> list[Play]:
+    """The plays of the sitting going on now, the oldest first; empty when nothing was played for SITTING_GAP."""
+    rows = await (await conn.execute(
+        """SELECT e.song_id, e.type, e.position, e.at, s.artists[1] AS artist, s.duration AS length, now() AS now
+             FROM events e JOIN songs s ON s.id = e.song_id
+            WHERE e.user_id = %s AND e.at > now() - interval '12 hours' ORDER BY e.at, e.id""", [user_id])).fetchall()
+    if not rows or rows[-1]["now"] - rows[-1]["at"] > SITTING_GAP + timedelta(seconds=rows[-1]["length"] or 0):
+        return []
+    found = sittings_of(plays_of(rows))
+    return found[-1] if found else []
+
+
+async def artists_kept(conn: AsyncConnection, plays: list[Play], queue: list[str]) -> list[str]:
+    """The artists of the songs in `queue` ("source:id" of each copy) that were kept in these plays: the most kept first, and of
+    two kept as often the latest. What was played before this queue is not in it, so it has no say."""
+    kept = {play.song for play in plays if play.kept}
+    if not kept:
+        return []
+    rows = await (await conn.execute(
+        "SELECT DISTINCT song_id FROM listings WHERE song_id = ANY(%s) AND source || ':' || source_id = ANY(%s)", [list(kept), queue])).fetchall()
+    here = {r["song_id"] for r in rows}
+    return [name for name, _ in Counter(play.artist for play in reversed(plays) if play.kept and play.song in here).most_common() if name]
+
+
+def left_in_a_row(plays: list[Play]) -> int:
+    """How many of the last songs were left, up to the one playing now."""
+    count = 0
+    for play in reversed(plays[:-1] if plays and plays[-1].heard is None else plays):
+        if play.kept:
+            break
+        count += 1
+    return count
+
+
 def score(plays: list[Play]) -> dict[str, tuple[int, int]]:
     """Each number as (how many, of how many)."""
     seen: set = set()

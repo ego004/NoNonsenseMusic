@@ -51,10 +51,10 @@ def test_every_fourth_song_is_one_you_love():
     """All new is tiring: a mood is put on to be enjoyed, not studied."""
     from datetime import datetime, timedelta, timezone
     long_ago = datetime.now(timezone.utc) - timedelta(days=60)
-    def heard(n, title, artists, loved):
-        return {"id": n, "last": long_ago, "title": title, "artists": artists, "sources": ["ytmusic"], "ids": [f"v{n}"], "liked": loved, "finished": loved, "loved": loved}
-    since = [heard(n, "something else", ["Someone"], False) for n in range(100, 160)]       # what was played last is held back
-    loved = [*since, *(heard(n, song(n).title, song(n).artists, True) for n in (30, 31))]
+    def heard(n):
+        return {"id": n, "last": long_ago, "title": song(n).title, "artists": song(n).artists, "sources": ["ytmusic"], "ids": [f"v{n}"],
+                "liked": True, "loved": True, "ends": 0, "kept": 0, "kept_last": None}
+    loved = [heard(30), heard(31)]
     got = order([[song(n) for n in range(40)]], known=Known(loved, set()), limit=12)
     assert [got.index("v30"), got.index("v31")] == [3, 7]
 

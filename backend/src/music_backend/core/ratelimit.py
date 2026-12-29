@@ -32,6 +32,7 @@ LIMITS: dict[str, tuple[int, int]] = {
     "signin_identity": (20, 3600),
     "recover_identity": (10, 3600),
     "search": (60, 60),
+    "copies": (60, 60),                 # POST /copies: asked for the songs coming up, so not out of what searching has
     "lyrics": (60, 60),
     "genius": (30, 60),
     "prefetch": (60, 60),

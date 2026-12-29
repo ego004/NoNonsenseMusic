@@ -162,6 +162,17 @@ async def resolve_song(conn: AsyncConnection, listings: list[Listing]) -> UUID:
     return song_id
 
 
+async def add_copies(conn: AsyncConnection, known: list[Listing], copies: list[Listing]) -> None:
+    """Give a stored song `copies` read from their source: it plays its best one from then on (matching.pick_best).
+    `known` are the client's listings, by which it is found; one nobody has kept or played is not stored."""
+    rows = await (await conn.execute(
+        """SELECT l.* FROM listings l JOIN unnest(%s::text[], %s::text[]) AS k(source, source_id)
+                                        ON (l.source, l.source_id) = (k.source, k.source_id)""",
+        [[l.source for l in known], [l.id for l in known]])).fetchall()
+    if rows and copies:
+        await resolve_song(conn, [_stored_listing(r) for r in rows] + copies)
+
+
 async def merge_songs(conn: AsyncConnection, from_id: UUID, into_id: UUID, why: str) -> None:
     """Make one song of two that are the same recording: from_id's copies, likes, plays and playlist entries move to
     into_id, and the merge is recorded (song_merges) with the song as it was and what moved, so split_song can undo it.
@@ -308,19 +319,32 @@ async def copies_of(conn: AsyncConnection, source: str, source_id: str) -> list[
 
 
 async def heard_songs(conn: AsyncConnection, user_id: UUID) -> list[dict]:
-    """Every song played in the last RECENT_DAYS, the latest first: when, its title and artists, its copies' ids, and
-    whether they love it (liked it, or finished it twice) or finished it at all. What autoplay goes by (services/autoplay.py)."""
+    """Every song the person knows, the latest first: played in the last RECENT_DAYS, liked, or in a playlist of theirs. When
+    they last heard it (`last`, None: not in that time), its title and artists, its copies' ids, how many times it ended (`ends`) and was `kept`
+    (60% of it heard, or two minutes), whether the last time (`kept_last`), and whether they love it (liked it, or finished it
+    twice). What autoplay goes by (services/autoplay.py)."""
     return await (await conn.execute(
-        """WITH played AS (SELECT song_id, max(at) FILTER (WHERE type = 'play') AS last, count(*) FILTER (WHERE type = 'finish') AS finishes
-                             FROM events WHERE user_id = %(user)s AND at > now() - make_interval(days => %(days)s)
+        """WITH mine AS (SELECT e.song_id, e.at, e.type, CASE WHEN e.type <> 'play' THEN
+                                  e.type = 'finish' OR e.position >= least(120, 0.6 * nullif(s.duration, 0)) END AS kept
+                           FROM events e JOIN songs s ON s.id = e.song_id
+                          WHERE e.user_id = %(user)s AND e.at > now() - make_interval(days => %(days)s)),
+                played AS (SELECT song_id, max(at) AS last, count(*) FILTER (WHERE type = 'finish') AS finishes, count(kept) AS ends,
+                                  count(*) FILTER (WHERE kept) AS kept,
+                                  (array_agg(kept ORDER BY at DESC) FILTER (WHERE kept IS NOT NULL))[1] AS kept_last
+                             FROM mine GROUP BY song_id),
+                chosen AS (SELECT song_id, bool_or(liked) AS liked
+                             FROM (SELECT song_id, true AS liked FROM likes WHERE user_id = %(user)s
+                                   UNION ALL
+                                   SELECT i.song_id, false FROM playlist_items i JOIN playlists p ON p.id = i.playlist_id
+                                    WHERE p.user_id = %(user)s) both_
                             GROUP BY song_id)
            SELECT s.id, p.last, s.title, s.artists, array_agg(l.source) AS sources, array_agg(l.source_id) AS ids,
-                  k.song_id IS NOT NULL AS liked, p.finishes >= 2 OR k.song_id IS NOT NULL AS loved, p.finishes > 0 AS finished
-             FROM played p JOIN songs s ON s.id = p.song_id JOIN listings l ON l.song_id = s.id
-             LEFT JOIN likes k ON k.user_id = %(user)s AND k.song_id = s.id
-            WHERE p.last IS NOT NULL
-            GROUP BY s.id, p.last, p.finishes, k.song_id
-            ORDER BY p.last DESC""",
+                  coalesce(c.liked, false) AS liked, coalesce(p.finishes, 0) >= 2 OR coalesce(c.liked, false) AS loved,
+                  coalesce(p.ends, 0) AS ends, coalesce(p.kept, 0) AS kept, p.kept_last
+             FROM played p FULL JOIN chosen c USING (song_id)
+             JOIN songs s ON s.id = song_id JOIN listings l ON l.song_id = s.id
+            GROUP BY s.id, p.last, c.liked, p.finishes, p.ends, p.kept, p.kept_last
+            ORDER BY p.last DESC NULLS LAST""",
         {"user": user_id, "days": RECENT_DAYS})).fetchall()
 
 

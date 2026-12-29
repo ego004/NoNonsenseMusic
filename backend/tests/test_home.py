@@ -2,13 +2,15 @@
 with, and songs new to them. No network: YouTube Music's reads are replaced."""
 import asyncio
 
+from collections import Counter
+
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
 from music_backend.core import db
 from music_backend.models import Listing
-from music_backend.services import library
+from music_backend.services import home, library
 from music_backend.sources import SourceUnavailable, jiosaavn, ytmusic
 from conftest import TEST_URL, sign_up
 
@@ -130,6 +132,11 @@ def test_start_gives_a_song_you_love_that_you_have_not_just_heard(client):
     assert {client.get("/start").json()["title"] for _ in range(10)} == {"Loved song 1"}
 
 
+def test_start_may_be_a_song_you_liked_and_never_played_here(client):
+    post(client, "/liked", by("Loved", 3))
+    assert client.get("/start").json()["title"] == "Loved song 3"
+
+
 def test_start_has_nothing_to_go_on_at_first(client):
     assert client.get("/start").status_code == 404
 
@@ -152,12 +159,19 @@ def artists(monkeypatch, songs: dict, related: dict):
     return asked
 
 
-def test_new_songs_are_by_artists_around_yours_you_have_not_played(client, monkeypatch):
-    artists(monkeypatch, {"Stan": 30, "Near": 20, "Close": 20, "Known": 20}, {"Stan": ["Near", "Close", "Known", "Down"]})
-    played(client, by("Stan", 1), 2, "finish", times=3), played(client, by("Stan", 1), 2)
+def test_new_songs_are_your_artists_famous_ones_you_have_not_heard_then_artists_around_them(client, monkeypatch):
+    """Until 29 Dec it was songs by strangers alone, any of their hundred: the famous ones of the artists they play come first."""
+    artists(monkeypatch, {"Stan": 100, "Near": 100, "Close": 100, "Known": 100}, {"Stan": ["Near", "Close", "Known", "Down"]})
+    for n in range(5):
+        played(client, by("Stan", n), 2, "finish", times=3), played(client, by("Stan", n), 2)
     played(client, by("Known", 1), 2, "finish", times=2), played(client, by("Known", 1), 2)
+    post(client, "/liked", by("Known", 0))                                              # liked, and never played here
     got = client.get("/discover").json()
-    assert {s["artists"][0] for s in got} == {"Near", "Close"} and len(got) >= 6
+    count = Counter(s["artists"][0] for s in got)
+    place = lambda s: int(s["title"].split()[-1])
+    assert set(count) == {"Stan", "Known", "Near", "Close"} and count["Stan"] + count["Known"] > count["Near"] + count["Close"] > 0
+    assert all(place(s) < home.FAMOUS for s in got), "none of their deep cuts"
+    assert not {"Stan song 0", "Stan song 4", "Known song 1", "Known song 0"} & set(titles(got)), "nothing you know"
     assert all(a["artists"] != b["artists"] for a, b in zip(got, got[1:])), "not one artist's songs in a row"
 
 

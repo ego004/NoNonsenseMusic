@@ -289,6 +289,25 @@ async def get_song(song_id: str) -> Listing:
         raise SongNotFound(song_id) from e
 
 
+async def get_songs(song_ids: list[str]) -> list[Listing]:
+    """Songs by their ids, in one request. An id it does not know, or a row that cannot be read, is left out. It answers
+    for a song it would not show in a search from the server's country (12 of 12)."""
+    try:
+        r = await http.get(SEARCH_URL, params = {"__call" : "song.getDetails", "pids" : ",".join(song_ids)} | PREAMBLE_PARAMS)
+        rows = r.json().get("songs", []) if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, AttributeError) as e:
+        raise SourceUnavailable(f"JioSaavn: {e!r}") from e
+    if rows is None:
+        raise SourceUnavailable(f"JioSaavn: unable to get song details, returned status code {r.status_code}")
+    listings = []
+    for row in rows:
+        try:
+            listings.append(to_listing(row))
+        except (ValidationError, KeyError, TypeError):
+            continue
+    return listings
+
+
 async def get_song_url(song_id: str, kbps : str = "320") -> str:
     """Direct audio URL for a JioSaavn song id (320 kbps AAC by default)."""
     song = await song_details(song_id)

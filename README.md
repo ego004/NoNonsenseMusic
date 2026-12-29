@@ -130,6 +130,9 @@ The Windows and Android app is written in Flutter, from one codebase. In a wide 
 
 - The apps collect no telemetry, analytics or crash reports.
 - YouTube links are looked up by your own device, not by the server.
+- A song found only on YouTube is searched for on JioSaavn by your device: it is sent the title and artist, and no account or name. Like any website, it sees your IP address.
+- Translating lyrics sends their text to Google, through your server.
+- In a jam, Autoplay can play songs because someone there knows them, without saying who. Turn off "Let friends see what I'm listening to" in Settings to be left out.
 - Once per launch, the apps ask GitHub whether a newer version exists. Settings can turn this off.
 - The server does not log IP addresses, searches or passwords.
 - Your library is stored in your server's database.

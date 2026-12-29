@@ -48,16 +48,18 @@ async def together(reads: Iterable[Awaitable[T | None]]) -> list[T]:
 
 @dataclass(frozen=True)
 class World:
-    """What autoplay picks from: the artist put on, their songs, their circle's, and the song's station."""
+    """What autoplay picks from: the artist put on, their songs, those of the other artists being played, their circle's, and
+    the song's station."""
     artist: str | None
     songs: list[Listing]
+    also: list[list[Listing]]
     circle: list[list[Listing]]
     station: list[Listing]
 
 
-async def read_world(radio: Callable, source: str, seed_id: str, artist_id: str | None, taken: dict) -> World | None:
-    """Read the station (`radio`, the source's own), the artist's songs and a few of their circle's (autoplay.draw), all at
-    once, and answer within WITHIN with what has come. The rest goes on being read, and is kept (answers) for the next
+async def read_world(radio: Callable, source: str, seed_id: str, artist_id: str | None, taken: dict, also: Iterable[str] = ()) -> World | None:
+    """Read the station (`radio`, the source's own), the artist's songs, those of `also` (the ids of the other artists being
+    played) and a few of the circle's (autoplay.draw), all at once, and answer within WITHIN with what has come. The rest goes on being read, and is kept (answers) for the next
     refill. An artist that cannot be read is left out. None when neither the station nor the artist's songs could be read."""
     began, get = time.monotonic(), asyncio.get_running_loop().create_task
 
@@ -76,9 +78,10 @@ async def read_world(radio: Callable, source: str, seed_id: str, artist_id: str 
     found = await page(artist_id) if artist_id else None
     ids = {name: id for id, name in found.related} if found else {}
     mine = [get(songs_of(artist_id))] if found else []
+    others = [get(songs_of(id)) for id in also if id != artist_id]
     circle = [get(songs_of(ids[name])) for name in autoplay.draw(list(ids), taken, autoplay.CIRCLE)]
     whole = [] if ids else [get(further())]                     # nobody around them is known: the station is read further
-    waiting = {near, *mine, *circle, *whole}
+    waiting = {near, *mine, *others, *circle, *whole}
     late.update(waiting)
     for task in waiting:
         task.add_done_callback(late.discard)
@@ -90,7 +93,8 @@ async def read_world(radio: Callable, source: str, seed_id: str, artist_id: str 
     songs = [come(task) for task in mine]
     if not any(songs) and near.result() is None:                # both were waited for by now
         return None
-    return World(found.name if found else None, songs[0] if songs else [], [songs for songs in map(come, circle) if songs],
+    return World(found.name if found else None, songs[0] if songs else [], [songs for songs in map(come, others) if songs],
+                 [songs for songs in map(come, circle) if songs],
                  (come(whole[0]) if whole else []) or come(near))
 
 

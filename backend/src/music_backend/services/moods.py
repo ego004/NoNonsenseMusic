@@ -56,15 +56,15 @@ def one(song: Listing) -> tuple[str, str]:
 
 def choose(songs: Sequence[tuple[float, Listing]], known: Known, taken: Mapping[str, tuple[float, float]], limit: int) -> list[Listing]:
     """`agree`'s songs for one person: an artist they take to counts for up to half as much again, every fourth song is one
-    they love and have not heard for a while, songs heard lately come last, and no artist comes twice in a row."""
+    they know and keep, the ones they left come last, and no artist comes twice in a row."""
     def worth(vote: tuple[float, Listing]) -> float:
         good, bad = taken.get(artist_key(vote[1].artists[0]), (0, 0))
         return vote[0] * (1 + 0.5 * good / (good + bad + 2))
     found = known.sort([s for _, s in sorted(songs, key=worth, reverse=True)])
     out, count = [], Counter()
-    new, loved = iter([*found.new, *found.through, *found.old]), iter(found.loved)
-    turns = chain.from_iterable([*islice(new, 3), *islice(loved, 1)] for _ in songs)
-    for s in [*turns, *(s for _, s in found.again)]:
+    new, known_ones = iter([*found.new, *found.old]), iter([s for _, s in found.known])
+    turns = chain.from_iterable([*islice(new, 3), *islice(known_ones, 1)] for _ in songs)
+    for s in [*turns, *(s for _, s in found.left)]:
         if count[artist_key(s.artists[0])] < PER_ARTIST:
             count[artist_key(s.artists[0])] += 1
             out.append(s)

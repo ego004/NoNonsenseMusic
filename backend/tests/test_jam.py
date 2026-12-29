@@ -1019,3 +1019,128 @@ async def test_a_host_who_keeps_seeking_still_moves_the_room():
     for seconds in (20, 40, 60):
         await hub.handle_command(room, room.host_id, JamCommand(type="seek", seconds=seconds), sender)
         assert room.position_seconds == seconds
+
+
+# ---------- 29 Dec: whose songs come next. The starter's music kept playing: autoplay had lined up ten songs
+# from the first one, and they stayed ahead of what anyone put on after; and a song tapped in a playlist came alone ----------
+
+def named(*ids) -> list[ListingIn]:
+    return [make_listing(i) for i in ids]
+
+
+def queue(room) -> list[tuple[str, str]]:
+    return [(e.listing.id.removeprefix("jam-"), e.origin) for e in room.queue]
+
+
+async def room_with_autoplay(*ids):
+    """A host and a member in a room playing song 0, and autoplay's songs `ids` after it."""
+    hub = jam.JamHub()
+    room, host, member, host_ws, member_ws = two_people_in_a_room(hub)
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(0)), host_ws)
+    hub.offered(host, room, [f"jiosaavn:jam-{i}" for i in ids])
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(*ids)), host_ws)
+    return hub, room, host, member, host_ws, member_ws
+
+
+@pytest.mark.anyio
+async def test_the_room_knows_which_songs_autoplay_added_and_who_added_the_rest():
+    hub, room, host, member, _, member_ws = await room_with_autoplay(1, 2)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9)), member_ws)
+    assert room.current.origin == "person" and room.current.added_by == host
+    assert room.queue[0].added_by == member and room.queue[0].origin == "person"
+    assert hub.state(room).model_dump(mode="json")["queue"][1]["origin"] == "autoplay"
+
+
+@pytest.mark.anyio
+async def test_a_song_someone_adds_comes_before_autoplays_and_sends_them_away():
+    """One is kept, so the room never falls silent while the host's app asks for songs that follow the new one. It is the last:
+    the app asks once per last song, and may have asked after an earlier one."""
+    hub, room, host, member, host_ws, member_ws = await room_with_autoplay(1, 2, 3, 4)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9)), member_ws)
+    assert queue(room) == [("9", "person"), ("4", "autoplay")]
+    hub.offered(host, room, ["jiosaavn:jam-11", "jiosaavn:jam-12"])
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(11, 12)), host_ws)
+    assert queue(room) == [("9", "person"), ("11", "autoplay"), ("12", "autoplay")], "the old one has gone"
+
+
+@pytest.mark.anyio
+async def test_a_song_someone_puts_on_now_turns_the_jam_to_it():
+    hub, room, _, member, _, member_ws = await room_with_autoplay(1, 2, 3, 4)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9), placement="now"), member_ws)
+    assert room.current.listing.id == "jam-9" and queue(room) == [("4", "autoplay")]
+
+
+@pytest.mark.anyio
+async def test_an_answer_that_was_on_its_way_when_someone_chose_a_song_does_not_fill_the_queue():
+    hub, room, host, member, host_ws, member_ws = await room_with_autoplay(1)
+    hub.offered(host, room, ["jiosaavn:jam-2", "jiosaavn:jam-3", "jiosaavn:jam-4"])
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9), placement="now"), member_ws)
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(2, 3, 4)), host_ws)
+    assert queue(room) == [("4", "autoplay")], "one, and the host's app asks again for songs that follow 9"
+    hub.offered(host, room, ["jiosaavn:jam-11", "jiosaavn:jam-12"])
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(11, 12)), host_ws)
+    assert queue(room) == [("11", "autoplay"), ("12", "autoplay")]
+
+
+@pytest.mark.anyio
+async def test_with_the_hosts_app_gone_autoplays_songs_stay():
+    hub, room, _, member, host_ws, member_ws = await room_with_autoplay(1, 2, 3)
+    hub.unregister(host_ws)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9)), member_ws)
+    assert queue(room) == [("9", "person"), ("1", "autoplay"), ("2", "autoplay"), ("3", "autoplay")]
+
+
+@pytest.mark.anyio
+async def test_autoplay_going_on_keeps_what_it_had():
+    hub, room, host, _, host_ws, _ = await room_with_autoplay(1, 2)
+    hub.offered(host, room, ["jiosaavn:jam-3"])
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(3)), host_ws)
+    assert queue(room) == [("1", "autoplay"), ("2", "autoplay"), ("3", "autoplay")]
+
+
+@pytest.mark.anyio
+async def test_a_song_the_host_adds_by_hand_is_the_hosts():
+    hub, room, host, _, host_ws, _ = await room_with_autoplay(1, 2)
+    await hub.handle_command(room, host, JamCommand(type="add", listings=named(1)), host_ws)
+    assert queue(room)[0] == ("1", "person")
+
+
+@pytest.mark.anyio
+async def test_a_song_tapped_in_a_playlist_goes_on_with_the_playlist_after_what_people_asked_for():
+    hub, room, _, member, _, member_ws = await room_with_autoplay(1, 2)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9)), member_ws)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(20, 21, 22), placement="now", rest_of_list=True), member_ws)
+    assert room.current.listing.id == "jam-20"
+    assert queue(room) == [("9", "person"), ("21", "list"), ("22", "list"), ("2", "autoplay")]
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(8)), member_ws)
+    assert queue(room)[:2] == [("9", "person"), ("8", "person")], "what people add plays before the list goes on"
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(30, 31), placement="now", rest_of_list=True), member_ws)
+    assert queue(room) == [("9", "person"), ("8", "person"), ("31", "list"), ("2", "autoplay")], "another list takes its place"
+
+
+@pytest.mark.anyio
+async def test_a_long_list_is_cut_to_what_fits_not_refused():
+    hub, room, _, member, _, member_ws = await room_with_autoplay()
+    for start in range(0, jam.MAX_QUEUE - 10, 10):
+        await hub.handle_command(room, member, JamCommand(type="add", listings=named(*range(100 + start, 110 + start))), member_ws)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(*range(50)), placement="now", rest_of_list=True), member_ws)
+    assert len(room.queue) == jam.MAX_QUEUE and member_ws.last()["type"] == "state"
+
+
+@pytest.mark.anyio
+async def test_a_song_of_autoplays_moved_up_by_hand_is_someones_and_stays():
+    hub, room, _, member, _, member_ws = await room_with_autoplay(1, 2, 3)
+    await hub.handle_command(room, member, JamCommand(type="move", entry_id=room.queue[2].entry_id, to_index=0), member_ws)
+    await hub.handle_command(room, member, JamCommand(type="add", listings=named(9)), member_ws)
+    assert queue(room) == [("3", "person"), ("9", "person"), ("2", "autoplay")]
+
+
+def test_what_a_jam_should_follow_is_the_last_song_someone_chose_and_the_others_choices():
+    hub = jam.JamHub()
+    room, host, member, *_ = two_people_in_a_room(hub)
+    entry = lambda i, who, origin="person": jam.JamQueueEntry(entry_id=uuid4(), listing=make_listing(i), added_by=who, origin=origin)
+    room.played = [entry(1, member), entry(2, host), entry(3, host)]
+    room.current, room.queue = entry(4, host), [entry(5, host, "autoplay")]
+    assert [e.listing.id for e in jam.JamHub.chosen(room)] == ["jam-4", "jam-1", "jam-3", "jam-2"]
+    assert hub.hosting(host, {"jiosaavn:jam-4"}) is room and hub.hosting(host, {"jiosaavn:jam-77"}) is None
+    assert hub.hosting(member, {"jiosaavn:jam-4"}) is None, "only the host's app asks for the room"

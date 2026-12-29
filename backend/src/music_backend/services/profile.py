@@ -25,6 +25,13 @@ async def set_share_activity(conn: AsyncConnection, user_id: UUID, share: bool) 
     await conn.execute("UPDATE users SET share_activity = %s WHERE id = %s", [share, user_id])
 
 
+async def sharing(conn: AsyncConnection, user_ids: list[UUID]) -> list[UUID]:
+    """Those of these people who let others see what they listen to, in the order given."""
+    rows = await (await conn.execute("SELECT id FROM users WHERE id = ANY(%s) AND share_activity", [user_ids])).fetchall()
+    share = {row["id"] for row in rows}
+    return [user_id for user_id in user_ids if user_id in share]
+
+
 async def set_avatar(conn: AsyncConnection, user_id: UUID, image: bytes, content_type: str) -> int:
     """Keep this picture as the person's: the version goes up by one, so it has a new address. Returns the version."""
     row = await (await conn.execute(

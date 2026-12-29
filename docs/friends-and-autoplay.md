@@ -6,7 +6,7 @@
 |---|---|
 | `GET /friends/activity` | The latest thing each friend played, live ones first. Only friends with `share_activity` on. Each entry: `user_id`, `username`, `avatar_version`, `song` (whole, so a tap plays it), `at`, `live`. |
 | `GET /profile` | You: `avatar_version` (null: none) and `share_activity`. |
-| `PATCH /profile` | `{"share_activity": bool}`. On by default; off hides you from every friend's feed. |
+| `PATCH /profile` | `{"share_activity": bool}`. On by default; off hides you from every friend's feed, and jams do not draw on what you know (docs/jam.md). |
 | `PUT /profile/avatar` | Your picture: the raw bytes of a JPEG or PNG, 32 to 512 px on a side, up to 150 KB. 400 not a picture, 413 too big, 415 another kind. |
 | `DELETE /profile/avatar` | Take it down. 204 even when there was none. |
 | `GET /avatars/{id}?v=` | A picture: yours or a friend's, else 404 (the same answer as no picture, so it tells a stranger nothing). `Cache-Control: private, max-age=31536000, immutable` and an `ETag`; the version in the address changes with the picture. |

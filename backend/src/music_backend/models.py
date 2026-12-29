@@ -217,6 +217,11 @@ class ListingsRequest(BaseModel):
     listings : list[ListingIn] = Field(min_length = 1, max_length = MAX_LISTINGS)
 
 
+class CopiesRequest(ListingsRequest):
+    # what the app found by searching JioSaavn itself, which shows each country its own songs
+    jiosaavn : list[Annotated[str, Field(pattern = r"^[A-Za-z0-9_-]{1,20}$")]] = Field(default = [], max_length = 10)
+
+
 class ListingsResponse(BaseModel):
     listings : list[Listing]
 
@@ -311,13 +316,14 @@ class PrefetchRequest(BaseModel):
 class RadioRequest(BaseModel):
     """Body of POST /radio: more songs after the queue runs low, seeded from the last song the user chose.
 
-    exclude holds the ids already in the queue, played ones too, so the station does not
-    repeat them. The server also excludes the account's last 50 played songs (a skipped song was
-    played first). skip_recent: sent by apps up to 0.7.0, no longer read.
+    exclude holds the ids already in the queue, played ones too, so none comes twice; it also says what is being played
+    (a playlist, say), whose artists the songs follow. left: how many songs were left in a row just now, from an app that
+    asks because of it: the last skip may not have reached the server yet. skip_recent: sent by apps up to 0.7.0, no longer read.
     """
     seed : PrefetchListing
     exclude : list[PrefetchListing] = Field(default = [], max_length = 100)
     limit : int = Field(default = 25, ge = 1, le = 50)
+    left : int = Field(default = 0, ge = 0, le = 100)
     skip_recent : bool = True
 
 class RadioResponse(BaseModel):
@@ -358,7 +364,7 @@ class GeniusRequest(BaseModel):
 class GeniusNote(BaseModel):
     fragment : str                          # the words of the song it is about, as Genius quotes them
     text : str                              # the note, plain text
-    verified : bool = False                 # written or confirmed by the artist
+    verified : bool = False                 # by an account Genius has verified
 
 class GeniusAbout(BaseModel):
     description : str | None
@@ -537,6 +543,10 @@ class JamQueueEntry(BaseModel):
     entry_id: UUID
     listing: Listing
     copies: list[Listing] = []
+    # who put it here, and how: a person, the rest of a list someone put on, or the host's autoplay. What people ask for
+    # plays first, then the list, then autoplay (services/jam.py)
+    origin: Literal["person", "list", "autoplay"] = "person"
+    added_by: UUID | None = None
 
 
 class JamMember(BaseModel):
@@ -622,6 +632,8 @@ class JamCommand(BaseModel):
     # add: "end" queues the songs last; "next" puts them first in the queue; "now" plays the first at once (the song
     # playing is dropped, as jump does) with the rest next. One command, so no other member's change lands in between
     placement: Literal["end", "next", "now"] = "end"
+    # add: the songs after the first are the rest of the list it was played from: they go on after what people ask for
+    rest_of_list: bool = False
 
     @field_validator("seconds")
     @classmethod

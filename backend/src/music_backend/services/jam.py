@@ -66,6 +66,10 @@ MAX_PLAYED = 50            # the songs a room keeps for Previous, newest last
 PREVIOUS_WITHIN = 3.0
 
 
+# the order the queue plays in, whatever order it was added in: what people ask for, the list someone put on, autoplay
+ORDER = {"person": 0, "list": 1, "autoplay": 2}
+
+
 class RoomNotFound(Exception):
     """Raised when no room matches the given id or code."""
 
@@ -104,6 +108,9 @@ class Room:
     only_host_controls: bool = False               # members may only add songs to the end of the queue
     touched_at: float = field(default_factory=time.monotonic)
     moved_at: float = 0.0                          # when a command last moved the playhead (STALE_REPORT)
+    offered: set[str] = field(default_factory=set)  # "source:id" of the songs autoplay last gave the host's app to add
+    turned: bool = False                           # someone chose a song since autoplay's were added: they follow an older one
+    late: bool = False                             # and since the host's app was given `offered`
 
 
 class JamHub:
@@ -127,7 +134,7 @@ class JamHub:
         self._rooms[room.id] = room
         self._by_code[code] = room.id
         if song is not None:
-            self._take(room, song)
+            self._take(room, song, user_id)
         return room
 
     def get(self, room_id: UUID) -> Room | None:
@@ -160,14 +167,14 @@ class JamHub:
             room.join_order.append(user_id)
         took = song is not None and room.current is None
         if took:
-            self._take(room, song)
+            self._take(room, song, user_id)
         self.touch(room)
         return room, added or took
 
     @staticmethod
-    def _take(room: Room, song: JamSong) -> None:
+    def _take(room: Room, song: JamSong, user_id: UUID) -> None:
         """Make `song` the room's current song, at its second, playing or paused as it was on the screen it came from."""
-        room.current = JamQueueEntry(entry_id=uuid4(), listing=song.listing, copies=list(song.copies))
+        room.current = JamQueueEntry(entry_id=uuid4(), listing=song.listing, copies=list(song.copies), added_by=user_id)
         duration = song.listing.duration
         room.position_seconds = min(song.seconds, duration) if duration > 0 else song.seconds
         room.position_at = time.time()
@@ -403,28 +410,38 @@ class JamHub:
             if not cmd.listings:
                 await sender.send_json({"type": "error", "detail": "Nothing to add."})
                 return
-            if len(room.queue) + len(cmd.listings) > MAX_QUEUE:
-                await sender.send_json({"type": "error", "detail": f"Queue is full ({MAX_QUEUE})."})
-                return
             if cmd.copies is not None and len(cmd.copies) != len(cmd.listings):
                 await sender.send_json({"type": "error", "detail": "The copies don't match the songs."})
                 return
             copies = cmd.copies or [[] for _ in cmd.listings]
-            entries = [JamQueueEntry(entry_id=uuid4(), listing=listing, copies=list(others))
-                       for listing, others in zip(cmd.listings, copies)]
-            if room.current is None:
-                room.current = entries[0]
-                room.queue.extend(entries[1:])
-                self._begin(room)                    # adding to an idle room starts it
-            elif cmd.placement == "now":
+            by_autoplay = user_id == room.host_id and cmd.placement == "end" and all(
+                f"{listing.source}:{listing.id}" in room.offered for listing in cmd.listings)
+            origins = ["autoplay" if by_autoplay else "list" if cmd.rest_of_list and n else "person" for n in range(len(copies))]
+            entries = [JamQueueEntry(entry_id=uuid4(), listing=listing, copies=list(others), origin=origin, added_by=user_id)
+                       for listing, others, origin in zip(cmd.listings, copies, origins)]
+            waiting = self._making_way(room, by_autoplay, cmd.rest_of_list)
+            if cmd.rest_of_list:                    # a long list plays as far as there is room
+                entries = entries[:max(1, MAX_QUEUE - len(waiting) + (room.current is None or cmd.placement == "now"))]
+            if len(waiting) + len(entries) > MAX_QUEUE + (cmd.rest_of_list and len(entries) > 1):
+                await sender.send_json({"type": "error", "detail": f"Queue is full ({MAX_QUEUE})."})
+                return
+            if by_autoplay and room.late:
+                entries = entries[-1:]              # chosen for the song before: one of them, and the app asks again
+            room.queue = waiting
+            room.turned = not by_autoplay or room.late
+            room.late = not by_autoplay and bool(room.offered)
+            if by_autoplay:
+                room.offered = set()                # the same song added by hand later is the host's own
+            now = room.current is None or cmd.placement == "now"        # adding to an idle room starts it
+            if now:
                 self._played(room)
-                room.current = entries[0]            # Play: this song at once; the one playing is dropped, as jump does
-                room.queue[0:0] = entries[1:]
+                room.current = entries.pop(0)       # Play: this song at once; the one playing is dropped, as jump does
                 self._begin(room)
-            elif cmd.placement == "next":
-                room.queue[0:0] = entries            # Play Next: first in the queue, in the order given
+            if cmd.placement in ("now", "next") and not cmd.rest_of_list:
+                room.queue[0:0] = entries           # Play Next: first in the queue, in the order given
             else:
-                room.queue.extend(entries)
+                for entry in entries:
+                    self._place(room, entry)
         elif cmd.type == "remove":
             if cmd.entry_id is None:
                 await sender.send_json({"type": "error", "detail": "Which entry?"})
@@ -445,7 +462,8 @@ class JamHub:
             if index is None:
                 await sender.send_json({"type": "error", "detail": "No such entry."})
                 return
-            entry = room.queue.pop(index)
+            # moved by hand: someone wants it there, so it is no longer autoplay's to take away
+            entry = room.queue.pop(index).model_copy(update={"origin": "person"})
             room.queue.insert(cmd.to_index, entry)
         elif cmd.type in ("only_host_plays", "only_host_controls"):
             if user_id != room.host_id:
@@ -470,6 +488,54 @@ class JamHub:
             room.moved_at = time.time()                  # something moved the playhead: reports in flight are stale
         self.touch(room)
         await self.broadcast(room, {"type": "state", "data": self.state(room).model_dump(mode="json")})
+
+    # ---- whose songs come next ----
+
+    @staticmethod
+    def _place(room: Room, entry: JamQueueEntry) -> None:
+        """At the end of its kind: before the rest of a list when someone asked for it, before autoplay's when a list goes on."""
+        after = (n for n, other in enumerate(room.queue) if ORDER[other.origin] > ORDER[entry.origin])
+        room.queue.insert(next(after, len(room.queue)), entry)
+
+    @staticmethod
+    def _making_way(room: Room, by_autoplay: bool, a_list: bool) -> list[JamQueueEntry]:
+        """The queue without what an add takes the place of. Autoplay's songs follow what was chosen before, so a song someone
+        chooses sends them away, all but the last: with one left the host's app asks for more (once per last song, so not an
+        earlier one, which it may have asked after), and the room is not silent until they come. That one goes when they do. Without the host's app there is nobody to ask, so they stay. Another list takes
+        the place of the last."""
+        queue = [e for e in room.queue if not (a_list and e.origin == "list")]
+        if by_autoplay:
+            return [e for e in queue if not (room.turned and e.origin == "autoplay")]
+        if room.host_id not in room.sockets.values():
+            return queue
+        last = next((e for e in reversed(queue) if e.origin == "autoplay"), None)
+        return [e for e in queue if e.origin != "autoplay" or e is last]
+
+    @staticmethod
+    def offered(user_id: UUID, room: Room, keys: list[str]) -> None:
+        """The songs autoplay gave the host's app for the room: when it adds them they are autoplay's, not the host's."""
+        if user_id == room.host_id:
+            room.offered, room.late = set(keys), False
+
+    def hosting(self, user_id: UUID, keys: set[str]) -> Room | None:
+        """The room this person hosts whose current or queued songs include one of `keys`: their app is asking for it, not for
+        their own queue on another device."""
+        for room in self._rooms.values():
+            if room.host_id == user_id and any(f"{e.listing.source}:{e.listing.id}" in keys
+                                               for e in [room.current, *room.queue] if e is not None):
+                return room
+        return None
+
+    @staticmethod
+    def chosen(room: Room) -> list[JamQueueEntry]:
+        """What people put on, not autoplay: the latest first, then the latest of each other person, then the rest. Whoever
+        chose last leads, and nobody's songs are the only ones the jam follows."""
+        by_time = [e for e in reversed([*room.played, *([room.current] if room.current else []), *room.queue]) if e.origin != "autoplay"]
+        firsts: list[JamQueueEntry] = []
+        for entry in by_time:
+            if entry.added_by not in {e.added_by for e in firsts}:
+                firsts.append(entry)
+        return firsts + [e for e in by_time if e not in firsts]
 
     @staticmethod
     def _begin(room: Room) -> None:
@@ -590,6 +656,11 @@ class JamHub:
             if code not in self._by_code:
                 return code
         raise RuntimeError("could not find a free room code")   # 8 chars from 32 symbols: not reachable
+
+
+def artist_id(entry: JamQueueEntry) -> str | None:
+    """YouTube Music's id of the song's artist, from whichever of its copies has one."""
+    return next((l.artist_ids[0] for l in [entry.listing, *entry.copies] if l.source == "ytmusic" and l.artist_ids), None)
 
 
 async def save_rooms(conn: AsyncConnection, hub: JamHub) -> int:

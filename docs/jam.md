@@ -75,7 +75,7 @@ The room's socket: `GET /ws/jam?ticket=…&room_id=…` (a ticket from `POST /ws
 | `{"type":"pong"}` | the answer to `ping` |
 
 From an app: the text `ping`, or a command `{"type": …}`: `play`, `pause`, `seek {seconds}`, `skip`, `previous`,
-`add {listings, copies, placement: end|next|now}`, `remove {entry_id}`, `move {entry_id, to_index}`, `jump {entry_id}`,
+`add {listings, copies, placement: end|next|now, rest_of_list}`, `remove {entry_id}`, `move {entry_id, to_index}`, `jump {entry_id}`,
 `ended {entry_id}`, `position {seconds}`, `only_host_plays {on}`, `only_host_controls {on}`. Each member may send 60
 messages a minute. The server closes a socket that has said nothing for 30 s.
 
@@ -165,10 +165,28 @@ did that until 12 Oct; the host's did until this spec).
 
 ## Autoplay
 
-The host's app, with Autoplay on: when the room has one song or fewer queued, it asks the radio for songs like the last
-one a person chose, never one Autoplay added (seeded from those, each refill drifted further off), leaving out the
-room's songs and the ones Autoplay added before, and adds them to the end, once per song asked about. One app asks, not
-every member's.
+The host's app, with Autoplay on: when the room has one song or fewer queued, it asks the radio for more and adds the
+answer to the end, once per last song. One app asks, not every member's. What it gets is the server's to decide, from the
+room and not from the host's account (until 29 Dec the starter's music kept playing):
+
+- **It follows what people put on**, the latest first, then the latest of each other member. Never a song Autoplay added:
+  seeded from those, each refill drifted further off.
+- **Everyone's taste counts the same**: songs any of them know and keep, and none that one of them usually leaves, nor by an
+  artist one of them keeps leaving ("average without misery", the usual way to choose for a group).
+- **Only people who share.** A song that comes up because someone knows it tells the others, so a member with "Let friends see
+  what I'm listening to" off (`users.share_activity`) is left out: none of their songs, no word of what they leave. Nobody is
+  told whose song it was in any case: the answer to `/radio` does not say.
+- **A song someone chooses turns the jam.** Each entry says who added it and how (`added_by`, `origin`: `person`, `list` or
+  `autoplay`). A song a person adds sends away what Autoplay had lined up for the song before, all but the last one: the
+  host's app then asks again, and the room is not silent until the answer comes. That one goes when it does. An answer
+  that was on its way is cut to one song and asked for again. With the host's app gone, nothing is sent away.
+
+## Whose songs come next
+
+What people ask for, then the rest of a list someone put on, then Autoplay's, whatever order they were added in. A song
+tapped in a playlist, an album, Liked Songs or Downloads plays at once and its list goes on after it, round to the songs
+above (`rest_of_list`, at most 50, cut to what fits); it used to come alone, and Autoplay followed it instead of the
+playlist. Another list takes the place of the last. A song moved by hand is a person's from then on.
 
 ## Connections, restarts and the room going away
 
@@ -193,7 +211,7 @@ The same on the Mac, Windows and Android. "Member" is any member who is not the 
 | Previous | in a song's first 3 s, the room's last song again for everyone, the one playing first in Up Next; later, the room's song from the start |
 | Seek (the line, ← →) | the room's song, for everyone |
 | Play on a song | that song now for everyone; the one playing is dropped |
-| Play on a list, Shuffle | the list (up to 50 songs) for everyone, from that song |
+| Play on a list, Shuffle, a song tapped in a list | that song for everyone, then the rest of the list (up to 50 songs) after what people ask for |
 | Play Next, Add to Queue | first in, or at the end of, the room's queue |
 | Up Next | shows the room's queue; drag, remove and double-click act on the room |
 | Start a jam with a song on screen | the room starts with it, where it is, playing or paused as it was; nothing restarts |

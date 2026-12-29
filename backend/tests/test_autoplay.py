@@ -1,4 +1,5 @@
-"""What autoplay gives (services/autoplay.py): the artist you put on, their circle, and the station, new songs first.
+"""What autoplay gives (services/autoplay.py): songs you know and keep by turns with new ones from the artist you put on,
+their circle and the station.
 
 `pick` is plain code over lists, so each promise is checked here without a server or a database."""
 import random
@@ -20,9 +21,14 @@ def songs(artist: str, count: int) -> list[Listing]:
     return [song(artist, n) for n in range(count)]
 
 
-def heard(listing: Listing, days_ago: float, loved: bool = False, finished: bool = False) -> dict:
-    return {"loved": loved, "finished": finished or loved, "last": NOW - timedelta(days=days_ago), "title": listing.title, "artists": listing.artists,
-            "sources": [listing.source], "ids": [listing.id]}
+def heard(listing: Listing, days_ago: float, kept: int = 1, ends: int | None = None, last: bool | None = None, liked: bool = False) -> dict:
+    """A song played `ends` times and kept (60% of it heard, or two minutes) `kept` times; `last`: whether the last time."""
+    ends = kept if ends is None else ends
+    return {"last": NOW - timedelta(days=days_ago), "title": listing.title, "artists": listing.artists, "liked": liked, "loved": liked or kept > 1,
+            "ends": ends, "kept": kept, "kept_last": kept > 0 if last is None else last, "sources": [listing.source], "ids": [listing.id]}
+
+
+MINUTES = 1 / 1440
 
 
 def world():
@@ -37,7 +43,7 @@ def given(limit=20, known=None, rng=None, **changes):
 
 def test_the_artist_and_their_circle_lead_and_the_stations_hits_follow():
     kinds = Counter(kind for kind, _ in given(20))
-    assert kinds == {"artist": 9, "circle": 8, "station": 3}
+    assert kinds == {"artist": 8, "circle": 8, "station": 4}
 
 
 def test_no_two_songs_of_one_artist_in_a_row():
@@ -68,18 +74,122 @@ def test_two_songs_of_one_artist_do_not_give_the_same_list():
 
 def test_deep_songs_come_up_and_the_known_ones_more_often():
     """An artist's songs are listed most played first: the first of them are likelier, and not always the same three."""
-    counts = Counter(int(s.id.split("-")[1]) for seed in range(300) for kind, s in given(10, rng=random.Random(seed)) if kind == "artist")
+    counts = Counter(int(s.id.split("-")[1]) for seed in range(300) for kind, s in given(10, taken={"stan": (9, 0)}, rng=random.Random(seed)) if kind == "artist")
     assert sum(counts[n] for n in range(10)) > sum(counts[n] for n in range(50, 60)) > 0
     assert counts.most_common(1)[0][1] < 300 * 0.5
 
 
-def test_what_you_just_played_never_comes_and_what_you_heard_lately_comes_last():
-    mine = songs("Stan", 60)
-    known = Known([heard(s, 0.01) for s in mine[:50]] + [heard(s, 5) for s in mine[50:58]], set())
-    order = [s.id for _, s in given(200, known=known)]
-    assert not {s.id for s in mine[:50]} & set(order)
-    assert min(order.index(s.id) for s in mine[50:58]) > order.index("Stan-58")
-    assert set(order[-8:]) == {s.id for s in mine[50:58]}
+def test_an_artist_new_to_you_starts_with_their_famous_songs():
+    """People go into music they do not know by its popular songs (Deezer's listeners, arXiv 2505.03568)."""
+    def famous(taken):
+        got = [int(s.id.split("-")[1]) for seed in range(200) for kind, s in given(10, taken=taken, rng=random.Random(seed)) if kind == "artist"]
+        return sum(n < 10 for n in got) / len(got)
+    assert famous({}) > 0.6 > famous({"stan": (9, 0)}) + 0.1
+
+
+def test_a_song_they_only_guest_on_comes_half_as_often_and_is_not_left_out():
+    """An artist's list has other people's songs with them in it, and film songs are listed under their composers."""
+    mixed = [s.model_copy(update={"artists": ["Host", "Stan"]}) if n % 2 else s for n, s in enumerate(songs("Stan", 40))]
+    count = Counter(s.artists[0] for r in range(300) for kind, s in given(8, artist=mixed, station=[], taken={"stan": (9, 0)}, rng=random.Random(r)) if kind == "artist")
+    assert 1.5 < count["Stan"] / count["Host"] < 2.8
+
+
+def test_a_list_is_by_the_artist_on_most_of_its_songs_not_by_the_first_songs_first_name():
+    film = [Listing(source="ytmusic", id=f"f{n}", title=f"Film song {n}", artists=[f"Composer {n}", "Singer"] if n < 3 else ["Singer"], album=None,
+                    duration=200, popularity=None) for n in range(40)]
+    assert autoplay.whose(film) == "singer"
+    deep = lambda taken: sum(int(s.id[1:]) >= 10 for r in range(200) for kind, s in given(8, circle=[film], taken=taken, rng=random.Random(r)) if kind == "circle")
+    assert deep({"singer": (9, 0)}) > 1.5 * deep({}), "the famous ones lead only for a singer new to them"
+
+
+# ---------- what may come again: on 13.8 million recommended plays of known songs in Yandex Music's public Yambda set, a
+# 14-day ban told nothing (70.0% kept outside it, 69.0% inside); this rule did (78.6% against 37.8%, 29 Dec) ----------
+
+def test_a_song_you_keep_may_come_again_after_half_an_hour_and_not_before():
+    """Another song by the artist, heard 50 minutes ago: good. The same after 20 minutes: too soon."""
+    mine = songs("Stan", 2)
+    known = Known([heard(mine[0], 50 * MINUTES), heard(mine[1], 20 * MINUTES)], set())
+    for r in range(20):
+        got = [s.id for _, s in given(200, known=known, rng=random.Random(r))]
+        assert "Stan-0" in got[:8] and "Stan-1" not in got
+
+
+def test_a_song_you_left_last_time_comes_after_everything_else_unless_you_nearly_always_keep_it():
+    left, once, usual = songs("Stan", 3)
+    known = Known([heard(left, 40, kept=1, ends=2, last=False), heard(once, 40, kept=0, ends=1), heard(usual, 40, kept=4, ends=5, last=False)], set())
+    order = [(kind, s.id) for kind, s in given(400, known=known)]
+    assert {id for _, id in order[-2:]} == {left.id, once.id}
+    assert ("favourite", usual.id) in order[:8]
+
+
+def test_a_like_counts_as_keeping_it_twice():
+    known = Known([heard(song("Stan", 0), 3, kept=0, ends=1, liked=True)], set())
+    assert "Stan-0" in [s.id for _, s in given(8, known=known)]
+
+
+def test_half_of_it_is_songs_you_know_and_the_rest_is_new():
+    """Two thirds of what Yandex Music's own recommender played were songs the listener knew; half here, to find more."""
+    known = Known([heard(s, 5) for s in [*songs("Stan", 20), *songs("Near1", 20)]], set())
+    kinds = Counter(kind for kind, _ in given(8, known=known))
+    assert kinds["favourite"] == 4 and kinds["artist"] and kinds["circle"]
+
+
+def test_the_songs_you_know_are_not_all_by_one_artist_and_not_always_the_same():
+    known = Known([heard(s, 5) for s in [*songs("Stan", 20), *songs("Near1", 20)]], set())
+    answers = [[s for kind, s in given(8, known=known, rng=random.Random(r)) if kind == "favourite"] for r in range(20)]
+    assert all({s.artists[0] for s in answer} == {"Stan", "Near1"} for answer in answers)
+    assert len({s.id for answer in answers for s in answer}) > 30
+
+
+def test_a_song_not_heard_today_is_likelier_than_one_heard_an_hour_ago():
+    known = Known([heard(s, 5 if n % 2 else 1 / 24) for n, s in enumerate(songs("Stan", 40))], set())
+    got = Counter(int(s.id.split("-")[1]) % 2 for r in range(100) for kind, s in given(8, known=known, rng=random.Random(r)) if kind == "favourite")
+    assert got[1] > 1.4 * got[0] > 0
+
+
+def test_after_two_songs_left_in_a_row_it_gives_what_you_know():
+    """After two left in a row, a known song they usually keep was kept 43% of the time and a new one 29% (Yambda)."""
+    known = Known([heard(s, 5) for s in [*songs("Stan", 20), *songs("Near1", 20)]], set())
+    kinds = Counter(kind for kind, _ in given(8, known=known, lost=True))
+    assert kinds["favourite"] >= 6
+
+
+# ---------- a playlist, or a sitting of several artists: not only the last song's ----------
+
+def test_the_other_artists_of_what_you_are_playing_get_every_other_turn():
+    also = [songs("Second", 30), songs("Third", 30)]
+    names = Counter(s.artists[0] for kind, s in given(40, also=also) if kind == "artist")
+    assert abs(names["Stan"] - names["Second"] - names["Third"]) <= 1 and names["Second"] and names["Third"]
+
+
+def test_an_artist_someone_there_cannot_stand_does_not_come_from_the_station_either():
+    got = given(40, taken={"star": autoplay.OUT})
+    assert got and "Star" not in {s.artists[0] for _, s in got}
+
+
+# ---------- a jam: what everyone there likes, and nothing one of them can't stand ----------
+
+def test_a_song_one_of_the_room_leaves_is_held_back_and_one_two_of_them_keep_comes_most():
+    shared, hers, hated = songs("Stan", 3)
+    me, her = [heard(shared, 5), heard(hated, 5)], [heard(shared, 9), heard(hers, 9), heard(hated, 9, kept=0, ends=2)]
+    known = Known(me, set(), others=[her])
+    first = Counter(next(s.id for kind, s in given(8, known=known, circle=[], station=[], artist=songs("Stan", 30), rng=random.Random(r))
+                         if kind == "favourite") for r in range(300))
+    assert first[shared.id] > first[hers.id] > 0 and hated.id not in first
+    assert [s.id for _, s in given(400, known=known)][-1] == hated.id
+
+
+def test_a_song_anyone_there_has_just_heard_waits():
+    known = Known([], set(), others=[[heard(song("Stan", 0), 10 * MINUTES)]])
+    assert "Stan-0" not in [s.id for _, s in given(400, known=known)]
+
+
+def test_everyone_there_counts_the_same_and_an_artist_one_of_them_leaves_is_out():
+    me, her = {"mine": (300, 0), "ours": (10, 0), "hated": (300, 0)}, {"hers": (12, 0), "ours": (10, 0), "hated": (0, 6)}
+    taken = autoplay.together([me, her])
+    count = Counter(name for r in range(1000) for name in draw(["mine", "hers", "ours", "hated"], taken, 2, random.Random(r)))
+    assert count["ours"] > max(count["mine"], count["hers"]) and count["hated"] == 0
+    assert count["mine"] < 2 * count["hers"], "300 plays of one do not drown the other's 12"
 
 
 def test_another_upload_of_a_song_you_know_is_that_song():
@@ -110,32 +220,6 @@ def test_with_no_circle_known_the_station_takes_its_turns():
 def test_only_a_station_keeps_the_stations_order():
     only = [song(f"Artist{n}", 1) for n in range(12)]
     assert [s.id for _, s in given(12, artist=[], circle=[], station=only)] == [s.id for s in only]
-
-
-def test_now_and_then_a_song_you_loved_and_have_not_heard_for_a_while():
-    """Only new songs is tiring: known ones are finished more often (64% against 50%)."""
-    loved = [heard(song("Stan", n), 30, loved=True) for n in range(20)] + [heard(song("Near1", n), 40, loved=True) for n in range(9)]
-    recent = [heard(song("Else", n), 1) for n in range(50)]             # the last 50 played are others
-    kinds = Counter(kind for kind, _ in given(24, known=Known(recent + loved, set())))
-    assert kinds["favourite"] == 3
-
-
-def test_a_favourite_heard_this_week_and_a_song_you_only_tried_are_not_favourites():
-    recent = [heard(song("Else", n), 1) for n in range(50)]
-    lately = [heard(song("Stan", n), 3, loved=True) for n in range(60)]
-    tried = [heard(song("Near1", n), 40) for n in range(40)]
-    assert "favourite" not in Counter(kind for kind, _ in given(24, known=Known(recent + lately, set()))), "heard this week"
-    assert "favourite" not in Counter(kind for kind, _ in given(24, known=Known(recent + tried, set()))), "not finished twice, nor liked"
-
-
-def test_a_song_heard_through_and_never_liked_comes_back_apart_from_the_favourites():
-    """They were kept as often as new songs (82%), and 307 of them had not been heard again (24 Dec)."""
-    recent = [heard(song("Else", n), 1) for n in range(50)]
-    through = [heard(song("Near1", n), 40, finished=True) for n in range(9)]
-    loved = [heard(song("Stan", n), 40, loved=True) for n in range(9)]
-    kinds = Counter(kind for kind, _ in given(27, known=Known(recent + through + loved, set())))
-    assert kinds["forgotten"] == kinds["favourite"] == 3
-    assert "forgotten" not in Counter(kind for kind, _ in given(27, known=Known(recent + [heard(song("Near1", n), 40) for n in range(9)], set()))), "left"
 
 
 # ---------- which artists of the circle get a turn: the ones you take to, and the ones not tried yet ----------

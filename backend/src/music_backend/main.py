@@ -12,10 +12,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from psycopg import errors
 
 from music_backend.core import db, ratelimit
-from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import, avatar, profile, taste, home, moods, translate, world
-from music_backend.services.matching import (rank_songs, merge_youtube, rank_albums, rank_artists, albums_by_name, artists_by_name, by_relevance,
+from music_backend.services import auth, autoplay, library, cache, genius, lyrics, friends, notifications, jam, readings, releases, served, spotify_import, avatar, profile, taste, home, moods, sittings, translate, world
+from music_backend.services.matching import (artist_key, rank_songs, merge_youtube, rank_albums, rank_artists, albums_by_name, artists_by_name, by_relevance,
                                              coverage, artists_match, library_first, to_song, VIDEO_KINDS, core_title, same_recording, same_video, DURATION_TOLERANCE)
-from music_backend.models import (HomeShelves, Mood, TranslateRequest, TranslateResponse, SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, ListingsResponse, Listing, SearchResponse,
+from music_backend.models import (HomeShelves, Mood, TranslateRequest, TranslateResponse, SpotifyImportRequest, SpotifyImportStatus, EventRequest, LibrarySong, ListingsRequest, CopiesRequest, ListingsResponse, Listing, SearchResponse,
                                   SearchSourceInfo, SongRef, SourceName, PlaylistRequest, PlaylistMetadata,
                                   PlaylistsResponse, PlaylistItemRef, PlaylistRows, PlaylistItems, MoveRequest, PrefetchRequest,
                                   PrefetchListing, RadioRequest, RadioResponse,
@@ -361,11 +361,26 @@ async def ranked_search(q: str, youtube: bool = False, filter: str = "all"
             not artist and not (first and coverage(q, to_song([first])) == 1))
 
 @app.post("/copies")
-async def other_copies(body: ListingsRequest, request: Request, user: Annotated[User, Depends(per_account("search"))]) -> ListingsResponse:
+async def other_copies(body: CopiesRequest, request: Request, user: Annotated[User, Depends(per_account("copies"))]) -> ListingsResponse:
     """Copies of a song besides the ones given, asked when none of those plays: the same recording found by searching every
     source for it, a song before a video. [] when there is none. An upload on YouTube counts only at the song's own length: a
-    remix is not the song, and playing it is worse than saying the song will not play."""
+    remix is not the song, and playing it is worse than saying the song will not play.
+
+    With `jiosaavn`, the ids the app found by searching JioSaavn from where it is: the ones that are the song, which a
+    stored song keeps. JioSaavn shows each country its own songs (one that found 1 of 40 from abroad found 20 of
+    the same 40 from inside the country they are sold in) and gives any of them by id."""
     given, asked = {(l.source, l.id) for l in body.listings}, body.listings[0]
+    if body.jiosaavn:                 # the app has searched, where it is: only what it found is looked at, and kept
+        try:
+            found = await jiosaavn.get_songs(body.jiosaavn)
+        except SourceUnavailable:
+            return ListingsResponse(listings=[])
+        copies = [l for l in found if (l.source, l.id) not in given and any(same_recording(mine, l) for mine in body.listings)]
+        copies.sort(key=lambda l: (abs(l.duration - asked.duration), -(l.popularity or 0), l.id))
+        remember_served(request, [to_song([l]) for l in copies])
+        async with request.app.state.pool.connection() as conn:
+            await library.add_copies(conn, body.listings, copies)
+        return ListingsResponse(listings=copies)
     query = f"{core_title(asked.title) or asked.title} {(asked.artists or [''])[0]}".strip()
     found = await asyncio.gather(*(search_one(name, source, query, albums=False, artists=False) for name, source in SOURCES.items()))
     copies = [l for source_listings, *_ in found for l in source_listings if (l.source, l.id) not in given
@@ -559,42 +574,64 @@ async def station_video(seed: PrefetchListing, copies: list[dict]) -> str | None
 @app.post("/radio")
 async def radio(body: RadioRequest, request: Request,
                 user: Annotated[User, Depends(per_account("radio"))]) -> RadioResponse:
-    """More songs to keep playing, from the song the person put on (MUS-3, services/autoplay.py): more of its artist, their
-    circle, and the song's station, new songs first.
+    """More songs to keep playing (MUS-3, services/autoplay.py): songs the person knows and keeps, by turns with new ones by
+    the artist they put on, the other artists of what they are playing, their circle, and the song's station.
 
     The seed is the last song of the queue. When autoplay gave it in this sitting, the songs start from the one the person
-    chose instead (taste.thread), so a long sitting stays where it was put.
+    chose instead (taste.thread), so a long sitting stays where it was put. `exclude` is the queue: the artists of the songs
+    in it that they kept share the turns, so a playlist goes on as itself and not as its last song.
+    For the host of a jam the room decides: what people put on, the latest first, and what everyone in it likes (docs/jam.md),
+    less those who hide what they listen to.
     YouTube Music's station is read from a video of the song (station_video); JioSaavn's own only for a song with none.
-    YouTube's Mix was asked first on 13-14 Oct: it follows the uploader's channel, and 75% of what it played was skipped (#24).
 
-    Dropped: the seed and the app's exclude list, and the last 50 songs played. `skip_recent` is still sent by apps up to
-    0.7.0 and no longer read: off, it gave the same songs over and over.
+    Dropped: the seed, the exclude list, a jam's played songs, and what was heard in the last half hour.
     200 with fewer songs (possibly none: the app stops asking) is a normal answer; 502 only when nothing could be read.
     """
+    asked, jams = f"{body.seed.source}:{body.seed.source_id}", request.app.state.jams
+    queue = [f"{ref.source}:{ref.source_id}" for ref in body.exclude]
+    room = jams.hosting(user.id, {asked, *queue})
+    chosen = jams.chosen(room) if room else []
     async with request.app.state.pool.connection() as conn:
-        chosen = await taste.thread(conn, user.id, f"{body.seed.source}:{body.seed.source_id}",
-                                    [f"{ref.source}:{ref.source_id}" for ref in body.exclude])
-        seed = PrefetchListing(source=chosen[0], source_id=chosen[1]) if chosen else body.seed
+        if chosen:
+            seed = PrefetchListing(source=chosen[0].listing.source, source_id=chosen[0].listing.id)
+            others, lost = [(jam.artist_id(entry), *entry.listing.artists[:1]) for entry in chosen], False
+            queue += [f"{e.listing.source}:{e.listing.id}" for e in [*room.played, *room.queue]]
+        else:
+            thread = await taste.thread(conn, user.id, asked, queue)
+            seed = PrefetchListing(source=thread[0], source_id=thread[1]) if thread else body.seed
+            sitting = await sittings.current(conn, user.id)
+            others = [(None, name) for name in await sittings.artists_kept(conn, sitting, [asked, *queue])]
+            lost = max(body.left, sittings.left_in_a_row(sitting)) >= autoplay.LOST
+        everyone = [user.id, *(member for member in room.members if member != user.id)] if room else [user.id]
+        # a song that comes up in a jam because someone knows it tells the others: only people who share what they listen to
+        people = (await profile.sharing(conn, everyone) if len(everyone) > 1 else everyone)[:autoplay.PEOPLE]
         copies = await library.copies_of(conn, seed.source, seed.source_id)
-        last = await library.copies_of(conn, body.seed.source, body.seed.source_id) if chosen else copies
-        known = autoplay.Known(await library.heard_songs(conn, user.id), await taste.given_lately(conn, user.id))
-        taken = await taste.artists(conn, user.id)
+        last = copies if seed == body.seed else await library.copies_of(conn, body.seed.source, body.seed.source_id)
+        heard = [await library.heard_songs(conn, person) for person in people]
+        known = autoplay.Known(heard[0] if heard else [], await taste.given_lately(conn, user.id), heard[1:])
+        taken = autoplay.together([await taste.artists(conn, person) for person in people])
+        their_ids = {artist_key(name): id for person in everyone[:autoplay.PEOPLE] for name, id in (await taste.artist_ids(conn, person)).items()}
     video = await station_video(seed, copies)
     source, seed_id = ("ytmusic", video) if video else (seed.source, seed.source_id)
-    exclude = {(ref.source, ref.source_id) for ref in [*body.exclude, body.seed, seed]} | {(source, seed_id)}
+    exclude = {tuple(key.split(":", 1)) for key in [asked, *queue]} | {(seed.source, seed.source_id), (source, seed_id)}
     artist_id = next((c["artist_ids"][0] for c in copies if c["source"] == "ytmusic" and c["artist_ids"]), None)
-    read = await world.read_world(SOURCES[source].radio, source, seed_id, artist_id, taken)
+    ids = [id or their_ids.get(artist_key(*name)) for id, *name in others if id or name]
+    also = [id for id in dict.fromkeys(ids) if id and id != artist_id][:autoplay.ALSO]
+    read = await world.read_world(SOURCES[source].radio, source, seed_id, artist_id, taken, also)
     if read is None:
         raise HTTPException(status_code=502, detail=f"{source} is unavailable right now")
     # a video's id is the same on YouTube and YouTube Music: a song played as either is excluded
     allowed = lambda songs: [l for l in songs if (l.source, l.id) not in exclude and ("youtube", l.id) not in exclude]
     names = [read.artist] if read.artist else copies[0]["artists"] if copies else []
     picked = autoplay.pick(allowed(read.songs), [allowed(songs) for songs in read.circle], allowed(read.station), known,
-                           body.limit, seed_artist = (names or [None])[0],
-                           playing = last[0]["artists"][0] if last and last[0]["artists"] else None)
+                           min(body.limit, autoplay.AT_ONCE), seed_artist = (names or [None])[0],
+                           playing = last[0]["artists"][0] if last and last[0]["artists"] else None,
+                           also = [allowed(songs) for songs in read.also], taken = taken, lost = lost)
     songs = [to_song([listing]) for _, listing in picked]
     await with_stored_copies(request, songs)
     await note_served(request, user, songs, [kind for kind, _ in picked], f"{seed.source}:{seed.source_id}")
+    if room:
+        jams.offered(user.id, room, [f"{l.source}:{l.id}" for song in songs for l in song.listings])
     return RadioResponse(songs = songs)
 
 
