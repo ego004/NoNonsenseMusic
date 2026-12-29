@@ -117,6 +117,19 @@ class _NoHealthChecks(logging.Filter):
 # Production must start Uvicorn with --no-access-log, so no address, URL or song identifier is
 # retained. This filter only keeps local development health checks quiet.
 logging.getLogger("uvicorn.access").addFilter(_NoHealthChecks())
+
+
+class _NoAddresses(logging.Filter):
+    """Uvicorn logs every WebSocket opened or refused with the person's address and the whole URL, its ticket too, and
+    --no-access-log does not stop it. The line stays, without them: that a jam connected is worth knowing, who did is not."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        if '"WebSocket ' in str(record.msg) and isinstance(record.args, tuple) and len(record.args) >= 2:
+            _, path, *rest = record.args
+            record.args = ("-", str(path).split("?", 1)[0], *rest)
+        return True
+
+
+logging.getLogger("uvicorn.error").addFilter(_NoAddresses())
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
