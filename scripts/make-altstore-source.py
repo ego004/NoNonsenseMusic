@@ -11,7 +11,8 @@ release, and the address that never changes is the latest release's:
 
 The .ipa is unsigned: SideStore and AltStore sign it with the installer's own Apple ID. The app entry carries both
 the older flat fields (version, versionDate, downloadURL, size) and the newer `versions` list, because both apps read
-whichever they know. Nothing here names a person: the developer is the GitHub handle.
+whichever they know. Nothing here names a person: the developer is the GitHub handle, and of the files given only their
+names are used, never where they are. Upload the icon with the release: that is where its address points.
 """
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ def plain_notes(notes_file: Path) -> str:
     return "\n".join(lines)
 
 
-def build(version: str, build_number: str, ipa: Path, icon: str, base_url: str, notes: str, today: str) -> dict:
+def build(version: str, build_number: str, ipa: Path, icon: Path, base_url: str, notes: str, today: str) -> dict:
     size = ipa.stat().st_size
     digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
     version_entry = {
@@ -59,7 +60,7 @@ def build(version: str, build_number: str, ipa: Path, icon: str, base_url: str, 
             "developerName": "ego004",
             "subtitle": "Your music server, on your phone",
             "localizedDescription": "Plays from your own NoNonsenseMusic server. Playlists, lyrics, jams, an equalizer and headphone correction.",
-            "iconURL": f"{base_url}/{icon}",
+            "iconURL": f"{base_url}/{icon.name}",
             "tintColor": "#1C1C1E",
             "screenshotURLs": [],
             "versions": [version_entry],
@@ -81,7 +82,7 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--date", default=date.today().isoformat())
     parser.add_argument("ipa", type=Path)
-    parser.add_argument("icon")
+    parser.add_argument("icon", type=Path)
     args = parser.parse_args()
     source = build(args.version, args.build, args.ipa, args.icon, args.base_url.rstrip("/"), plain_notes(args.notes), args.date)
     app = source["apps"][0]
@@ -89,6 +90,10 @@ def main() -> None:
     # the app is under a megabyte zipped (884 KB, 29 Oct); an empty or failed zip is a few KB
     if not app["downloadURL"].endswith(args.ipa.name) or app["size"] < 200_000:
         problems.append("the .ipa looks wrong (name or size)")
+    if not args.icon.is_file():
+        problems.append("there is no icon file")
+    if str(Path.home()) in json.dumps(source, ensure_ascii=False) or Path.home().name.lower() in json.dumps(source, ensure_ascii=False).lower():
+        problems.append("it names this Mac's user")
     if problems:
         sys.exit(f"not written: {', '.join(problems)}")
     args.out.mkdir(parents=True, exist_ok=True)
