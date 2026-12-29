@@ -116,7 +116,7 @@ class _ProfileSettingsState extends State<ProfileSettings> {
                     }
                   },
             title: const Text('Let friends see what I\'m listening to'),
-            subtitle: const Text('They see the song you are playing, and the last one you played. Off hides you from their list.'),
+            subtitle: const Text('They see the song you are playing, and the last one you played. Off hides you from their list, and jams play nothing because you know it.'),
           ),
         ]);
       },

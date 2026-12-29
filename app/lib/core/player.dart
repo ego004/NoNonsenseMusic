@@ -17,6 +17,7 @@ import 'catalog.dart';
 import 'download_store.dart';
 import 'loopback_audio.dart';
 import 'jam.dart';
+import 'jiosaavn_lookup.dart';
 import 'models.dart';
 import 'mp4_defrag.dart';
 import 'play_queue.dart';
@@ -118,12 +119,23 @@ class Player extends ChangeNotifier implements JamPlayer {
   int _networkTries = 0; // tries at the current song that the network failed
   bool _waiting = false; // for the network, between two of them
   bool _askedForCopies = false; // the server was asked for other copies of the current song
+  int _pausesAtLoad = 0; // _pauses when the load running now began: more since, and you paused meanwhile
+
+  /// YouTube sent the start of the last song asked of it and refused the rest (AudioDownload.isCutOff). It then does so to
+  /// every song until the app starts again, so its other copies are passed over. Over once a whole song of its comes in.
+  bool _youTubeCutsOff = false;
+  static const _cutOffReason = "YouTube isn't sending whole songs right now.";
+
+  /// What JioSaavn has of the songs asked about, by Track.id (empty when it has none), and the asking still going on.
+  final _onJioSaavn = <String, List<Listing>>{};
+  final _askingJioSaavn = <String, Future<List<Listing>?>>{};
 
   /// [audio] and [fetches]: tests give fakes; the app uses the system's player and the shared cache.
   Player({ja.AudioPlayer? audio, AudioDownloads? fetches})
       : _audio = audio ?? ja.AudioPlayer(audioPipeline: AndroidSound.available ? AndroidSound.shared.pipeline : null),
         _fetches = fetches ?? AudioDownloads.shared,
         _cache = (fetches ?? AudioDownloads.shared).cache {
+    _fetches.onEnded = _fetchEnded;
     _applyVolume();
     _subs.add(_audio.playerStateStream.listen((st) {
       final playing = st.playing && st.processingState != ja.ProcessingState.completed;
@@ -191,8 +203,9 @@ class Player extends ChangeNotifier implements JamPlayer {
   /// How many times something was chosen to play: songs asked for before the last of them are not played (core/start.dart).
   int choices = 0;
 
-  /// [wholeList]: a list's own Play or Shuffle button. In a jam it plays the list (up to 50 songs) for the room; every
-  /// other call is a tap on one song and plays just that one.
+  /// [wholeList]: a list's own Play or Shuffle button. In a jam it plays the list (up to 50 songs) for the room, and so
+  /// does a tap on a song in a list ([PlayQueue.isList]), from that song and round to the ones above it; a song of a
+  /// search or a shelf comes alone.
   Future<void> play(List<Track> tracks,
       {int startAt = 0, List<String>? keys, String? source, bool shuffled = false, bool wholeList = false}) async {
     _heading = 1;
@@ -200,9 +213,10 @@ class Player extends ChangeNotifier implements JamPlayer {
     if (jam != null) {
       if (startAt >= tracks.length) return;
       // the jam says what it did (JamSession.add)
-      return jam!.add(
-          wholeList ? (shuffled ? ([...tracks]..shuffle()) : tracks.sublist(startAt)).take(50).toList() : [tracks[startAt]],
-          placement: 'now');
+      final rest = wholeList || PlayQueue.isList(source) ? [...tracks.skip(startAt + 1), ...tracks.take(startAt)] : <Track>[];
+      final list = [tracks[startAt], ...rest];
+      if (shuffled) wholeList ? list.shuffle() : list.setAll(1, rest..shuffle());
+      return jam!.add(list, placement: 'now', asList: rest.isNotEmpty);
     }
     await _skipIfPlaying();
     queue.load(tracks, startAt, keys: keys, source: source, shuffled: shuffled);
@@ -228,6 +242,7 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   Future<void> next() async {
     if (jam != null) return jam!.skip();
+    if (current != null) _autoplay.skipped(queue.entries[queue.index], await readPosition());
     await _skipIfPlaying();
     _heading = 1;
     _go(queue.indexAfterNext());
@@ -319,6 +334,12 @@ class Player extends ChangeNotifier implements JamPlayer {
   void seek(double seconds) {
     if (jam != null) return jam!.seek(seconds);
     _seekLocal(seconds);
+  }
+
+  /// From a line of the lyrics, or a note's "Play from here": a paused song plays too, as on the Mac.
+  void playFrom(double seconds) {
+    seek(seconds);
+    if (!isPlaying) togglePlayPause();
   }
 
   void _seekLocal(double seconds) {
@@ -599,12 +620,15 @@ class Player extends ChangeNotifier implements JamPlayer {
   }
 
   void _start() {
-    final t = current;
-    if (t == null) return;
-    _copy = 0;
+    if (current == null) return;
+    final first = _startCopy(current!);
+    // found on JioSaavn since the song was queued: with its other copies from here on
+    if (!current!.listings.any((l) => l.key == first.key)) queue.addCopies(_onJioSaavn[current!.id]!);
+    final t = current!;
+    _copy = t.listings.indexWhere((l) => l.key == first.key);
     _tried
       ..clear()
-      ..add(0);
+      ..add(_copy);
     _reported = false;
     _refetched = false;
     _cutAt = null;
@@ -616,15 +640,82 @@ class Player extends ChangeNotifier implements JamPlayer {
     // Silent, not paused: the player's "playing" is what the buttons show, and what the new song starts with
     _hushed = true;
     _applyVolume();
-    _load(t.listings[0]);
+    _load(first);
     _announce();
+    unawaited(_findOnJioSaavn(t));
     notifyListeners();
+  }
+
+  /// The copy a song starts with: its best; for one known only on YouTube, JioSaavn's when it was found there in the same
+  /// version. While YouTube is cutting songs off, any other source's. One already kept on this device plays whole.
+  Listing _startCopy(Track t) {
+    final best = t.best;
+    if (jam != null || t.chosen || !YouTubeLookup.resolvesOnDevice(best.source)) return best;
+    if (_downloads.folder != null && _downloads.fileFor(t) != null || _cache.peek(best.key) != null) return best;
+    if (_jioSaavnFirst) {
+      for (final l in _onJioSaavn[t.id] ?? const <Listing>[]) {
+        if (l.explicit == null || best.explicit == null || l.explicit == best.explicit) return l;
+      }
+    }
+    return _worthAsking(best) ? best : t.listings.where(_worthAsking).firstOrNull ?? best;
+  }
+
+  /// JioSaavn's copies come first, unless Settings › Playback › Preferred Source says YouTube.
+  static bool get _jioSaavnFirst => Track.preferredSource == null || Track.preferredSource == 'jiosaavn';
+
+  bool _worthAsking(Listing l) => !(_youTubeCutsOff && YouTubeLookup.resolvesOnDevice(l.source));
+
+  /// A song's copies on JioSaavn, looked for from here (JioSaavnLookup) once a run. None for a song that has one already.
+  Future<List<Listing>> _lookOnJioSaavn(Track t) async {
+    if (t.listings.any((l) => l.source == 'jiosaavn')) return const [];
+    final known = _onJioSaavn[t.id];
+    if (known != null) return known;
+    final found = await (_askingJioSaavn[t.id] ??= () async {
+      try {
+        final ids = await JioSaavnLookup.ids(t.title, t.artists.firstOrNull);
+        return ids.isEmpty ? const <Listing>[] : await Catalog.copies(t.listings, onJioSaavn: ids);
+      } catch (_) {
+        return null; // no answer: asked again the next time
+      }
+    }());
+    _askingJioSaavn.remove(t.id);
+    if (found != null) _onJioSaavn[t.id] = found;
+    return found ?? const [];
+  }
+
+  /// The song that just started, and has only YouTube's copies: JioSaavn's join them. It plays on as it is; they are there
+  /// at once if YouTube cuts it off, in the source menu, and first the next time.
+  Future<void> _findOnJioSaavn(Track t) async {
+    if (jam != null || !_jioSaavnFirst) return;
+    final found = await _lookOnJioSaavn(t);
+    if (current?.id != t.id) return;
+    final more = _unknown(found);
+    if (more.isEmpty) return;
+    queue.addCopies(more);
+    notifyListeners();
+  }
+
+  /// Those of [found] the current song does not have.
+  List<Listing> _unknown(List<Listing> found) {
+    final known = {...?current?.listings.map((l) => l.key)};
+    return [for (final l in found) if (!known.contains(l.key)) l];
+  }
+
+  /// A song's fetch is over. Refused after its start, the song playing goes to another copy now, or says why it cannot,
+  /// instead of playing the seconds it has and standing silent. Paused, it waits: nothing starts by itself.
+  void _fetchEnded(AudioDownload d) {
+    if (!YouTubeLookup.resolvesOnDevice(d.key.split(':').first)) return;
+    if (d.isComplete) _youTubeCutsOff = false;
+    if (!d.isCutOff) return;
+    _youTubeCutsOff = true;
+    if (playingListing?.key != d.key || _fromFile != null || !(_audio.playing || _loading)) return;
+    _failed(paused: _loading && _pauses != _pausesAtLoad);
   }
 
   /// Loads [l] and plays it, or leaves it paused with [start] false. [resumeAt] is the second to carry on from when a
   /// copy is chosen in the middle of a song; a second or less, or the last two, start the copy from its beginning.
   Future<void> _load(Listing l, {bool fresh = false, bool start = true, double? resumeAt}) async {
-    final mine = ++_loads, pauses = _pauses;
+    final mine = ++_loads, pauses = _pausesAtLoad = _pauses;
     final began = DateTime.now();
     _restoredAt = null;
     _startsAt = math.max(0, resumeAt ?? _resumeAt ?? 0);
@@ -744,12 +835,14 @@ class Player extends ChangeNotifier implements JamPlayer {
     final mine = ++_loads;
     _askedForCopies = _loading = true;
     try {
-      final more = await Catalog.copies(t.listings);
+      var more = _unknown(await _lookOnJioSaavn(t));
+      if (mine != _loads) return;
+      if (more.isEmpty) more = _unknown((await Catalog.copies(t.listings)).where(_worthAsking).toList());
       if (mine != _loads) return;
       if (more.isNotEmpty) {
         queue.addCopies(more);
         PlaybackLog.add('  → another copy found: ${more.first.source} ${more.first.id}');
-        _copy = t.listings.length;
+        _copy = current!.listings.indexWhere((l) => l.key == more.first.key);
         _tried.add(_copy);
         _refetched = false;
         return await _load(more.first, start: start, resumeAt: _cutAt);
@@ -867,8 +960,8 @@ class Player extends ChangeNotifier implements JamPlayer {
 
   /// The songs whose fetch is worth keeping: the playing one and the next.
   Set<String> _wanted(String? playing) {
-    final next = queue.upNext.firstOrNull?.listings.first.key;
-    return {?playing, ?next};
+    final next = queue.upNext.firstOrNull;
+    return {?playing, if (next != null) _startCopy(next).key};
   }
 
   /// One line in the playback log about the copy that is playing.
@@ -902,17 +995,18 @@ class Player extends ChangeNotifier implements JamPlayer {
     final cut = _ready && at > 3 && at < duration - 3;
     if (cut) _cutAt = at;
     final failedCopy = t.listings[_copy];
-    if (cut && at > _pickedUpAt + 10) {
+    final cutOff = !_worthAsking(failedCopy); // YouTube refuses the rest of every song: a new link changes nothing
+    if (cut && !cutOff && at > _pickedUpAt + 10) {
       _pickedUpAt = at;
       _log('cut off at ${at.round()} s of ${duration.round()} s: picked up again from a new link');
       _load(failedCopy, fresh: true, start: start, resumeAt: at);
       return;
     }
-    _log(cut ? 'cut off again at ${at.round()} s, near where it was picked up: this copy is given up on' : 'would not play');
+    _log(cutOff ? 'YouTube refused it past its start' : cut ? 'cut off again at ${at.round()} s, near where it was picked up: this copy is given up on' : 'would not play');
     // a YouTube link this device looked up and that would not play: never handed out again
     if (YouTubeLookup.resolvesOnDevice(failedCopy.source)) YouTubeLookup.instance.forget(failedCopy.id);
     _tried.add(_copy);
-    final next = List.generate(t.listings.length, (i) => i).where((i) => !_tried.contains(i)).firstOrNull;
+    final next = List.generate(t.listings.length, (i) => i).where((i) => !_tried.contains(i) && _worthAsking(t.listings[i])).firstOrNull;
     if (next != null) {
       final failed = failedCopy.sourceName, to = t.listings[next].sourceName;
       _copy = next;
@@ -920,7 +1014,7 @@ class Player extends ChangeNotifier implements JamPlayer {
       _refetched = false;
       // "another" when both copies are from one source: "didn't load. Playing the YouTube Music copy" reads as nonsense
       PlaybackLog.add('  → the ${t.listings[next].source} ${t.listings[next].id} copy${_cutAt == null ? '' : ', from ${_cutAt!.round()} s'}');
-      _show(failed == to ? "That $failed copy didn't load. Playing another $to copy." : "That $failed copy didn't load. Playing the $to copy.");
+      _show('${cutOff ? _cutOffReason : "That $failed copy didn't load."} Playing ${failed == to ? 'another' : 'the'} $to copy.');
       // paused by the user and then failing hands over paused; a copy that failed while loading was meant to play
       _load(t.listings[next], start: start, resumeAt: _cutAt);
       return;
@@ -941,7 +1035,8 @@ class Player extends ChangeNotifier implements JamPlayer {
       _show("Stopped: “${t.title}” and the two before it didn't play. Press play to try again.");
       return;
     }
-    _show("Couldn't play “${t.title}”.");
+    final cutsIt = _youTubeCutsOff && t.listings.any((l) => YouTubeLookup.resolvesOnDevice(l.source));
+    _show("Couldn't play “${t.title}”.${cutsIt ? ' $_cutOffReason' : ''}");
     // on in the direction of travel (a song that was heard first failed mid-song: forward); with nothing before it,
     // the song after, back to where ⏮ started
     final back = _heading < 0 && _heard.elapsed < const Duration(seconds: 3);
@@ -973,24 +1068,47 @@ class Player extends ChangeNotifier implements JamPlayer {
   static const prefetchAhead = 2;
 
   void _announce() {
-    Api.prefetch(queue.upNext.take(prefetchAhead).map((t) => t.best).toList()).catchError((_) {});
-    // the next song whole, once the playing one is all in; a song that is neither is no longer fetched
-    final playing = playingListing?.key;
-    _fetches.keep(_wanted(playing));
-    _fetches
-        .prefetchNext(playingKey: playing, next: queue.upNext.firstOrNull?.listings.first,
-            linkFor: (l) async => Uri.parse(await Api.audioUrl(l)))
-        .catchError((_) {});
+    unawaited(_makeReady());
     _refill();
   }
 
+  int _readying = 0; // the newest _makeReady: an older one, waiting for JioSaavn's answer, stops
+
+  Future<void> _makeReady() async {
+    final mine = ++_readying;
+    final playing = playingListing?.key;
+    _fetches.keep(_wanted(playing));
+    final next = queue.upNext.take(prefetchAhead).toList();
+    // a song known only on YouTube is looked for on JioSaavn first: made ready before that, it was fetched from both
+    if (jam == null && _jioSaavnFirst) {
+      final unknown = next.where((t) => !t.chosen && !_onJioSaavn.containsKey(t.id));
+      await Future.wait(unknown.map(_lookOnJioSaavn));
+      if (mine != _readying) return;
+      _fetches.keep(_wanted(playing));
+    }
+    Api.prefetch(next.map(_startCopy).toList()).catchError((_) {});
+    // the next song whole, once the playing one is all in; a song that is neither is no longer fetched
+    _fetches
+        .prefetchNext(playingKey: playing, next: next.isEmpty ? null : _startCopy(next.first),
+            linkFor: (l) async => Uri.parse(await Api.audioUrl(l)))
+        .catchError((_) {});
+  }
+
   /// Asks the server's radio for songs like the last one the user chose when Up Next runs low (see [Autoplay]).
+  /// A list played from its middle goes round to its first songs before that.
   Future<void> _refill() async {
+    final waiting = queue.upcoming.length;
+    if (autoplay && jam == null && queue.repeat == Repeat.off && waiting <= Autoplay.lowWater && queue.goRound()) {
+      _announce();
+      notifyListeners();
+      return;
+    }
     final due = _autoplay.due(queue, enabled: autoplay, blocked: jam != null);
+    if (queue.upcoming.length != waiting) notifyListeners();
     if (due == null) return;
     final List<Track> songs;
     try {
-      songs = await Catalog.radio(due.seed, due.exclude);
+      songs = await Catalog.radio(due.seed, due.exclude, left: due.left);
     } catch (_) {
       return; // not asked again until the queue's last song changes, or a new queue
     }

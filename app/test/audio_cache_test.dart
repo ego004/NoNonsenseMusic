@@ -21,6 +21,7 @@ class FakeAudioHost extends http.BaseClient {
   final files = <String, Uint8List>{};
   final fail = <String, int>{};
   final whole = <String>{};
+  final cut = <String, Future<void>?>{}; // sent up to the first piece, the rest refused (once this completes), as YouTube does
   final hold = <String, Future<void>>{};
   final asked = <String>[]; // "path bytes=a-b"
 
@@ -38,6 +39,10 @@ class FakeAudioHost extends http.BaseClient {
     if (data == null) return http.StreamedResponse(const Stream.empty(), 404, request: request);
     if (whole.contains(path)) return http.StreamedResponse(Stream.value(data), 200, request: request);
     final m = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(range)!;
+    if (cut.containsKey(path) && m[1] != '0') {
+      await cut[path];
+      return http.StreamedResponse(const Stream.empty(), 403, request: request);
+    }
     final from = int.parse(m[1]!), to = (int.parse(m[2]!) + 1).clamp(0, data.length);
     return http.StreamedResponse(Stream.value(data.sublist(from, to)), 206,
         headers: {'content-range': 'bytes $from-${to - 1}/${data.length}'}, request: request);

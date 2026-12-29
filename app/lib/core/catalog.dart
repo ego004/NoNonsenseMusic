@@ -231,14 +231,16 @@ class Catalog {
   static Future<PlaylistSummary> pinAlbum(AlbumRef ref) async => PlaylistSummary.fromJson(
       await Api.sendJson('POST', 'albums/pin', {'source': ref.source, 'source_id': ref.id}) as Map<String, dynamic>);
 
-  /// POST /radio: songs to go on with after [seed], leaving out [exclude] (the server takes 100 at most: the newest, at
-  /// its end, as on the Mac).
-  static Future<List<Track>> radio(Listing seed, List<Listing> exclude, {int limit = 20}) async {
+  /// POST /radio: songs to go on with after [seed], leaving out [exclude], the queue, whose artists they follow too (the
+  /// server takes 100 at most: the newest, at its end, as on the Mac). [left]: how many you left in a row just now, when
+  /// that is why it is asked.
+  static Future<List<Track>> radio(Listing seed, List<Listing> exclude, {int limit = 20, int left = 0}) async {
     final newest = exclude.length > 100 ? exclude.sublist(exclude.length - 100) : exclude;
     final j = await Api.sendJson('POST', 'radio', {
       'seed': {'source': seed.source, 'source_id': seed.id},
       'exclude': [for (final l in newest) {'source': l.source, 'source_id': l.id}],
       'limit': limit,
+      'left': left,
     }) as Map<String, dynamic>;
     return _tracks(j['songs']);
   }
@@ -267,10 +269,14 @@ class Catalog {
       (await Api.sendJson('POST', 'searched', {'listings': [for (final l in song) l.toJson()]}) as Map)['song_id'] as String;
   static Future<void> forgetSearched([String? songId]) => Api.sendJson('DELETE', songId == null ? 'searched' : 'searched/$songId', const {});
 
-  /// POST /copies: other copies of the same recording than [known], none of which plays.
-  static Future<List<Listing>> copies(List<Listing> known) async {
-    final j = await Api.sendJson('POST', 'copies', {'listings': [for (final l in known) l.toJson()]}) as Map<String, dynamic>;
-    return [for (final l in j['listings'] as List? ?? const []) Listing.fromJson(l as Map<String, dynamic>)];
+  /// POST /copies: other copies of the same recording than [known], none of which plays. [onJioSaavn]: the ids this device
+  /// found there (JioSaavnLookup), of which the ones that are this recording come back, kept with the song by the server.
+  /// A server older than this looks on every source instead: only JioSaavn's are taken.
+  static Future<List<Listing>> copies(List<Listing> known, {List<String>? onJioSaavn}) async {
+    final j = await Api.sendJson('POST', 'copies',
+        {'listings': [for (final l in known) l.toJson()], 'jiosaavn': ?onJioSaavn}) as Map<String, dynamic>;
+    final found = [for (final l in j['listings'] as List? ?? const []) Listing.fromJson(l as Map<String, dynamic>)];
+    return onJioSaavn == null ? found : [for (final l in found) if (l.source == 'jiosaavn') l];
   }
 
   /// The best match for [name] among [found]: the same name first (case and accents ignored), else the first, which

@@ -11,7 +11,10 @@ class RadioRequest {
 
   /// The id of the queue's last song when the request was made; the answer is used only if it is still the last.
   final String lastId;
-  const RadioRequest(this.seed, this.exclude, this.lastId);
+
+  /// How many of Autoplay's songs were left in a row just now, when that is why it is asked.
+  final int left;
+  const RadioRequest(this.seed, this.exclude, this.lastId, {this.left = 0});
 }
 
 /// Autoplay (Up Next › ∞): when two songs or fewer are left, songs like the last one the user chose are added so the
@@ -28,12 +31,26 @@ class Autoplay {
 
   String? _askedAfter;
 
+  // Autoplay's songs you skipped within 20 s, one after another
+  int _left = 0;
+
+  /// Next pressed on [entry] at [seconds]: counts Autoplay's songs left at once.
+  void skipped(Entry? entry, double seconds) => _left = entry != null && entry.autoplay && seconds < 20 ? _left + 1 : 0;
+
   /// Forgets the last song asked after, for a new queue.
   void reset() => _askedAfter = null;
 
   /// Returns the request to make now, or null. Calling it counts as asking: the same last song is not asked after twice.
   RadioRequest? due(PlayQueue queue, {required bool enabled, bool blocked = false}) {
-    if (!enabled || blocked || queue.repeat != Repeat.off || queue.upcoming.length > lowWater) return null;
+    if (!enabled || blocked || queue.repeat != Repeat.off) return null;
+    final left = _left;
+    if (left >= 2) {
+      // two in a row: what it had lined up is not what you want
+      _left = 0;
+      _askedAfter = null;
+      queue.dropAutoplay();
+    }
+    if (queue.upcoming.length > lowWater) return null;
     final tracks = queue.tracks;
     if (tracks.isEmpty) return null;
     final last = tracks.last;
@@ -53,6 +70,6 @@ class Autoplay {
     ].where((l) => seen.add(l.key)).toList();
     // the server takes 100: the newest, which are the ones a refill would otherwise repeat
     final exclude = all.length > maxExcluded ? all.sublist(all.length - maxExcluded) : all;
-    return RadioRequest(seed, exclude, last.id);
+    return RadioRequest(seed, exclude, last.id, left: left);
   }
 }

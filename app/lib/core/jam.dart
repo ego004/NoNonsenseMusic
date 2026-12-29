@@ -134,7 +134,7 @@ class JamState {
 @immutable
 class JamCommand {
   const JamCommand._(this.type,
-      {this.seconds, this.listings, this.copies, this.entryId, this.placement, this.toIndex, this.on});
+      {this.seconds, this.listings, this.copies, this.entryId, this.placement, this.toIndex, this.on, this.restOfList = false});
 
   const JamCommand.play() : this._('play');
   const JamCommand.pause() : this._('pause');
@@ -153,8 +153,10 @@ class JamCommand {
 
   /// [placement]: 'end' (Add to Queue), 'next' (Play Next) or 'now' (Play: at once, the song playing dropped).
   /// [copies]: each song's other copies, in the order of [listings], for members whose device cannot play the first.
-  const JamCommand.add(List<Listing> listings, {String placement = 'end', List<List<Listing>>? copies})
-      : this._('add', listings: listings, copies: copies, placement: placement);
+  /// [restOfList]: the songs after the first are the rest of the list it was played from; what people ask for plays
+  /// before them.
+  const JamCommand.add(List<Listing> listings, {String placement = 'end', List<List<Listing>>? copies, bool restOfList = false})
+      : this._('add', listings: listings, copies: copies, placement: placement, restOfList: restOfList);
 
   /// The host plays the room on their device alone (true), or every member's device plays it (false, the default).
   const JamCommand.onlyHostPlays(bool on) : this._('only_host_plays', on: on);
@@ -173,6 +175,7 @@ class JamCommand {
   final String? placement;
   final int? toIndex;
   final bool? on;
+  final bool restOfList;
 
   Map<String, dynamic> toJson() => {
         'type': type,
@@ -183,6 +186,7 @@ class JamCommand {
         'placement': ?placement,
         'to_index': ?toIndex,
         'on': ?on,
+        if (restOfList) 'rest_of_list': true,
       };
 
   /// At most this many other copies go with a song (the server's MAX_JAM_COPIES).
@@ -506,17 +510,21 @@ class JamSession extends ChangeNotifier {
 
   /// Play ('now'), Play Next ('next') and Add to Queue ('end') in a jam: one command each, placed by the server, and
   /// the user told what happened. While the host controls the room, a member's Play and Play Next add to the end.
-  void add(List<Track> tracks, {String placement = 'end'}) {
-    if (tracks.isEmpty) return;
+  /// [asList]: the first song plays and the rest of its list goes on after what people ask for (at most 50); while the
+  /// host controls the room, only the first.
+  void add(List<Track> songs, {String placement = 'end', bool asList = false}) {
+    if (songs.isEmpty) return;
+    final tracks = songs.take(asList && !canControl ? 1 : 50).toList();
+    final goesOn = asList && tracks.length > 1;
     final asked = placement;
     if (placement != 'end' && !canControl) placement = 'end';
     if (!_send(JamCommand.add([for (final t in tracks) t.best],
-        placement: placement, copies: [for (final t in tracks) JamCommand.otherCopies(t)]))) {
+        placement: placement, copies: [for (final t in tracks) JamCommand.otherCopies(t)], restOfList: goesOn))) {
       return;
     }
-    final what = tracks.length == 1 ? '“${tracks.first.title}”' : '${tracks.length} songs';
+    final what = tracks.length == 1 || goesOn ? '“${tracks.first.title}”' : '${tracks.length} songs';
     final notice = switch (placement) {
-      'now' => 'Playing $what in the jam',
+      'now' => 'Playing $what in the jam${goesOn ? ', then the rest of the list' : ''}',
       'next' => '$what plays next in the jam',
       _ => 'Added $what to the jam',
     };

@@ -61,9 +61,11 @@ class PlayQueue {
             {
               'best': e.track.best.toJson(), 'listings': [for (final l in e.track.listings) l.toJson()],
               'image': e.track.image, 'n': e.n, 'key': e.key, 'queued': e.queued, 'atEnd': e.atEnd, 'autoplay': e.autoplay,
+              'chosen': e.track.chosen,
             }
         ],
         'index': index, 'shuffled': isShuffled, 'repeat': repeat.name, 'source': source, 'origin': origin,
+        'above': above.toList(),
       };
 
   /// The queue as it was, each song playing the same copy. Throws, changing nothing, on a file it cannot read.
@@ -73,7 +75,7 @@ class PlayQueue {
         Entry(
             Track(Listing.fromJson(s['best'] as Map<String, dynamic>),
                 [for (final l in s['listings'] as List) Listing.fromJson(l as Map<String, dynamic>)],
-                image: s['image'] as String?, choosingVersion: false),
+                image: s['image'] as String?, choosingVersion: false, chosen: s['chosen'] == true),
             (s['n'] as num).toDouble(), s['key'] as String,
             queued: s['queued'] as bool, atEnd: s['atEnd'] as bool, autoplay: s['autoplay'] as bool),
     ];
@@ -84,6 +86,7 @@ class PlayQueue {
     repeat = again;
     source = j['source'] as String?;
     origin = j['origin'] as String?;
+    above = {...?(j['above'] as List?)?.cast<String>()}; // none: saved by a version before 0.8.1
   }
 
   List<Track> get tracks => entries.map((e) => e.track).toList();
@@ -107,6 +110,7 @@ class PlayQueue {
     this.source = source;
     origin = source;
     isShuffled = false;
+    above = !shuffled && isList(source) ? {for (final e in entries.take(index)) e.key} : {};
     if (shuffled && entries.isNotEmpty) {
       // the chosen song first, then every other song shuffled, including the ones above it, as in Apple Music
       final chosen = entries.removeAt(index);
@@ -150,7 +154,44 @@ class PlayQueue {
   }
 
   void moveTo(int i) {
-    if (i >= 0 && i < entries.length) index = i;
+    if (i < 0 || i >= entries.length) return;
+    index = i;
+    above.removeAll(entries.skip(i).map((e) => e.key)); // gone back to: it and the ones after it play from here
+  }
+
+  /// The songs above the one you tapped in a list, not played yet, by key: they come after its last one ([goRound]).
+  Set<String> above = {};
+
+  /// Whether a queue from [source] is a list you put on, which plays whole: a playlist, an album, Liked Songs,
+  /// Downloads. Not an artist's top songs, a search or Recently Played. As on the Mac and iPhone.
+  static bool isList(String? source) =>
+      source != null &&
+      (source.startsWith('playlist:') || source.startsWith('album:') || source == 'liked' || source == 'downloads');
+
+  /// The list is running out: the songs above the one you started it from come next, so a playlist plays whole before
+  /// Autoplay adds anything. False when there are none.
+  bool goRound({Random? rng}) {
+    final back = entries.where((e) => above.contains(e.key)).toList();
+    above = {};
+    final playing = currentKey;
+    if (back.isEmpty || playing == null) return false;
+    final rest = entries.where((e) => !back.contains(e)).toList();
+    var n = rest.map((e) => e.n).reduce(max);
+    if (isShuffled) back.shuffle(rng);
+    entries = [...rest, for (final e in back) e.copyWith(n: ++n)];
+    index = entries.indexWhere((e) => e.key == playing);
+    source = null; // an edit to the list now would put them back above
+    return true;
+  }
+
+  /// Autoplay's songs still to come go, all but the next: you left the last ones, so others are asked for.
+  void dropAutoplay() {
+    final next = upcoming.where((e) => e.autoplay).firstOrNull;
+    entries = [
+      ...entries.take(index + 1),
+      for (final e in upcoming)
+        if (!e.autoplay || identical(e, next)) e,
+    ];
   }
 
   /// The playing song has [more] copies than were known: they come after its own.

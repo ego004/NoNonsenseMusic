@@ -128,6 +128,63 @@ void main() {
     });
   });
 
+  group('a list plays whole before Autoplay', () {
+    PlayQueue from(int i, String? source, {bool shuffled = false}) =>
+        PlayQueue()..load(abcde, i, keys: keys, source: source, shuffled: shuffled);
+
+    test('the songs above the one you tapped come after its last one, once', () {
+      final q = from(3, 'playlist:1');
+      expect(q.goRound(), isTrue);
+      expect((names(q), q.current?.title), ('deabc', 'd'));
+      expect(q.goRound(), isFalse);
+      q.setShuffle(true);
+      q.setShuffle(false);
+      expect(names(q), 'deabc', reason: 'its order from now on');
+    });
+
+    test('gone back to b: only a is left to come round', () {
+      final q = from(3, 'playlist:1')..moveTo(1);
+      expect(q.goRound(), isTrue);
+      expect((names(q), q.current?.title), ('bcdea', 'b'));
+    });
+
+    test('a playlist, an album, Liked Songs and Downloads; not a search or an artist, nor a shuffled list', () {
+      for (final source in ['playlist:1', 'album:ytmusic:x', 'liked', 'downloads']) {
+        expect(from(3, source).goRound(), isTrue, reason: source);
+      }
+      for (final source in [null, 'search', 'artist', 'recent']) {
+        expect(from(3, source).goRound(), isFalse, reason: '$source');
+      }
+      expect(from(3, 'playlist:1', shuffled: true).goRound(), isFalse, reason: 'all of it is queued already');
+    });
+
+    test('an edit to the playlist after that does not put them back above', () {
+      final q = from(3, 'playlist:1')..goRound();
+      q.sync('playlist:1', [for (final k in keys) item(k)]);
+      expect(names(q), 'deabc');
+    });
+
+    test('after a relaunch it still goes round', () {
+      final q = PlayQueue()..restore(from(3, 'playlist:1').toJson());
+      expect(q.goRound(), isTrue);
+      expect(names(q), 'deabc');
+      final old = from(3, 'playlist:1').toJson()..remove('above');
+      expect((PlayQueue()..restore(old)).goRound(), isFalse, reason: 'saved by a version before 0.8.1');
+    });
+  });
+
+  test("two of Autoplay's songs left: one of those to come stays, and all of yours", () {
+    final q = PlayQueue()..load([song('a')], 0, shuffled: false);
+    for (final t in ['v', 'w', 'x', 'y']) {
+      q.appendAutoplay(song(t));
+    }
+    q
+      ..append(song('b'))
+      ..moveTo(2)
+      ..dropAutoplay();
+    expect(names(q), 'abvw');
+  });
+
   group('Up Next by hand', () {
     test('drag, remove, clear; afterwards the queue is yours, and still says where it came from', () {
       final q = PlayQueue()..load(abcde, 0, keys: keys, source: 'playlist:9', shuffled: false);

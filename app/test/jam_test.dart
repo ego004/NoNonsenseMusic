@@ -288,6 +288,35 @@ void main() {
       expect(player.radioSeeds, isEmpty);
     });
 
+    test('a list put on goes out as one add, the first song now and the rest after what people ask for', () async {
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a'))));
+      final list = [for (var i = 0; i < 60; i++) Track(listing('s$i'), [listing('s$i')])];
+      jam.add(list, placement: 'now', asList: true);
+      expect((sent().last['placement'], sent().last['rest_of_list'], (sent().last['listings'] as List).length), ('now', true, 50));
+      expect(player.calls.last, 'say Playing “Song” in the jam, then the rest of the list');
+      jam.add(list.take(1).toList(), placement: 'now', asList: true);
+      expect(sent().last.containsKey('rest_of_list'), isFalse, reason: 'one song is no list');
+      await push(stateMessage(roomJson(host: 'u2', current: entry('e1', listing('a')))..['only_host_controls'] = true));
+      jam.add(list, placement: 'now', asList: true);
+      expect((sent().last['placement'], (sent().last['listings'] as List).length), ('end', 1),
+          reason: 'the host controls the room: only the song asked for');
+    });
+
+    test("after someone chose a song the server leaves the last of Autoplay's: the host asks again", () async {
+      const me = [('me', 'kai')];
+      await joinAsMember(roomJson(host: 'u2', current: entry('e1', listing('a'))));
+      player
+        ..isPlaying = true
+        ..radio = [for (final id in ['r1', 'r2', 'r3']) Track(listing(id), [listing(id)])];
+      await push(stateMessage(roomJson(host: 'me', current: entry('e1', listing('a')), members: me)));
+      await push(stateMessage(roomJson(host: 'me', current: entry('e1', listing('a')), members: me,
+          queue: [for (final id in ['r1', 'r2', 'r3']) entry('q$id', listing(id))])));
+      expect(player.radioSeeds, hasLength(1));
+      await push(stateMessage(
+          roomJson(host: 'me', current: entry('e9', listing('z')), queue: [entry('qr3', listing('r3'))], members: me)));
+      expect(player.radioSeeds, hasLength(2));
+    });
+
     test("the host's Autoplay follows the last song a person chose, never one it added", () async {
       const me = [('me', 'kai')];
       Track track(String id) => Track(listing(id), [listing(id)]);

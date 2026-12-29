@@ -99,7 +99,7 @@ void main() {
     await tester.tap(find.text('Roll up all my ones, take my chances'));
     await tester.pumpAndSettle();
     expect(find.text(note.text), findsOneWidget);                  // SelectableText shows it as a Text too
-    expect(find.text('Genius · verified by the artist'), findsOneWidget);
+    expect(find.text('Genius Verified'), findsOneWidget);
     expect(find.ancestor(of: find.text('Play from here'), matching: find.byType(GlassCard)), findsOneWidget);
     await tester.tap(find.text('Play from here'));
     await tester.pumpAndSettle();

@@ -73,7 +73,7 @@ void main() {
     await tester.tap(find.text('First made-up line'));
     await tester.pumpAndSettle();
     expect(find.text('A made-up note.'), findsOneWidget);
-    expect(find.text('Genius · verified by the artist'), findsOneWidget);
+    expect(find.text('Genius Verified'), findsOneWidget);
     expect(tapped, 0, reason: 'the note opened; the song did not jump');
     await tester.tap(find.text('Play from here'));
     await tester.pumpAndSettle();

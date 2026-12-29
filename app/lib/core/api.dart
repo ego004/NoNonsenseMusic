@@ -584,7 +584,7 @@ String? whyNoAnswer(Object e) => switch (e) {
 class GeniusNote {
   final String fragment; // the song's words it is about, as Genius quotes them
   final String text;
-  final bool verified; // written or confirmed by the artist
+  final bool verified; // by an account Genius has verified
   const GeniusNote(this.fragment, this.text, {this.verified = false});
 }
 

@@ -8,21 +8,35 @@ import 'package:http/http.dart' as http;
 import 'audio_cache.dart';
 import 'models.dart';
 import 'range_fetcher.dart';
+import 'youtube.dart';
 
 /// One song's audio, fetched once from its start to its end in bounded ranges and written to a file as the ranges
 /// arrive, so a song is never held in memory. The player is fed from it while it arrives (see LoopbackAudio); a seek
 /// far past what has arrived is fetched on its own. Complete, the `.part` file is renamed to [target].
 class AudioDownload {
-  AudioDownload({required this.key, required this.link, required this.target, required this.fetcher, this.onDone})
-      : _length = int.tryParse(link.queryParameters['clen'] ?? ''); // YouTube's links say the length
+  AudioDownload({required this.key, required Uri link, required this.target, required this.fetcher, this.renew, this.onDone, this.onEnded})
+      : _link = link,
+        _length = int.tryParse(link.queryParameters['clen'] ?? ''); // YouTube's links say the length
 
   final String key;
-  final Uri link;
+  Uri get link => _link; // where it is fetched from, which a refused link changes
+  Uri _link;
   final File target;
   final RangeFetcher fetcher;
 
+  /// Asks for a new link, once, when the source refuses the one it has: YouTube's stop working when the phone changes
+  /// networks. Null when there is no other to ask for.
+  final Future<Uri> Function()? renew;
+
   /// Called once the file is in place.
   final void Function()? onDone;
+
+  /// Called when the fetch is over, whole or not; not when it was cancelled. The player hears at once that a song will
+  /// not come in: it went on for the seconds it had, then stood silent (29 Dec: YouTube did this to 2 launches of 8).
+  final void Function(AudioDownload)? onEnded;
+
+  /// The source sent the start of the song and refused the rest, by a new link too.
+  bool get isCutOff => _failure is RangeRefused && _received > 0;
 
   File get _part => File('${target.path}.part');
   int _received = 0;
@@ -91,13 +105,26 @@ class AudioDownload {
   }
 
   Future<void> _run() async {
-    var size = RangeFetcher.firstRange;
+    var size = RangeFetcher.firstRange, renewed = false;
     try {
       await _part.parent.create(recursive: true);
       _out = await _part.open(mode: FileMode.write);
       while (!_cancelled) {
         if (_length != null && _received >= _length!) break;
-        final piece = await fetcher.fetchWithRetry(link, _received, _received + size - 1);
+        final RangeChunk piece;
+        try {
+          piece = await fetcher.fetchWithRetry(link, _received, _received + size - 1);
+        } on RangeRefused {
+          if (renewed || renew == null || _cancelled) rethrow;
+          renewed = true;
+          Uri? fresh;
+          try {
+            fresh = await renew!();
+          } catch (_) {}
+          if (fresh == null) rethrow; // what refused it is what is reported, not that no new link came
+          _link = fresh;
+          continue;
+        }
         if (_cancelled) break;
         _length ??= piece.total;
         if (piece.data.isEmpty) break;
@@ -132,6 +159,7 @@ class AudioDownload {
     });
     _finished = true;
     if (_renamed) onDone?.call();
+    if (!_cancelled) onEnded?.call(this);
     _wake();
   }
 
@@ -196,6 +224,9 @@ class AudioDownloads {
   final AudioCache cache;
   final RangeFetcher fetcher;
   final _running = <String, AudioDownload>{};
+
+  /// Told of every fetch that is over (AudioDownload.onEnded): the player's.
+  void Function(AudioDownload)? onEnded;
   int _generation = 0;
   Future<void> _gate = Future.value();
 
@@ -209,9 +240,17 @@ class AudioDownloads {
       return known;
     }
     final download = AudioDownload(
-        key: key, link: link, target: cache.path(key), fetcher: fetcher, onDone: () => cache.evict(keep: key));
+        key: key, link: link, target: cache.path(key), fetcher: fetcher, renew: _renewal(key), onDone: () => cache.evict(keep: key),
+        onEnded: (d) => onEnded?.call(d));
     _running[key] = download;
     return download;
+  }
+
+  /// A new link for a YouTube copy; JioSaavn's never change.
+  static Future<Uri> Function()? _renewal(String key) {
+    final at = key.indexOf(':');
+    if (at < 0 || !YouTubeLookup.resolvesOnDevice(key.substring(0, at))) return null;
+    return () async => Uri.parse(await YouTubeLookup.instance.audioUrl(key.substring(at + 1), fresh: true));
   }
 
   /// Stops every fetch but these songs'.

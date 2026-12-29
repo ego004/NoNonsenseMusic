@@ -207,6 +207,7 @@ class _AlbumViewState extends State<AlbumView> {
       '${tracks.length} ${tracks.length == 1 ? 'song' : 'songs'}',
       if (album.minutes > 0) '${album.minutes} min',
     ].join(' · ');
+    final source = 'album:${album.ref.source}:${album.ref.id}'; // plays whole (PlayQueue.isList)
     return LayoutBuilder(builder: (context, box) {
       final narrow = box.maxWidth < _narrow;
       final side = narrow ? 20.0 : 32.0;
@@ -244,12 +245,12 @@ class _AlbumViewState extends State<AlbumView> {
                   icon: FluentIcons.play_24_filled,
                   label: 'Play',
                   filled: true,
-                  onTap: tracks.isEmpty ? null : () => Scope.of(context).player.play(tracks, wholeList: true),
+                  onTap: tracks.isEmpty ? null : () => Scope.of(context).player.play(tracks, source: source, wholeList: true),
                 ),
                 ActionPill(
                   icon: FluentIcons.arrow_shuffle_24_regular,
                   label: 'Shuffle',
-                  onTap: tracks.isEmpty ? null : () => Scope.of(context).player.play(tracks, shuffled: true, wholeList: true),
+                  onTap: tracks.isEmpty ? null : () => Scope.of(context).player.play(tracks, source: source, shuffled: true, wholeList: true),
                 ),
                 RoundAction(
                   icon: pinned ? FluentIcons.pin_24_filled : FluentIcons.pin_24_regular,
@@ -276,7 +277,7 @@ class _AlbumViewState extends State<AlbumView> {
           sliver: SliverFixedExtentList.builder(
             itemExtent: songRowExtent(context),
             itemCount: tracks.length,
-            itemBuilder: (_, i) => SongRow(queue: tracks, index: i, number: i + 1),
+            itemBuilder: (_, i) => SongRow(queue: tracks, index: i, number: i + 1, source: source),
           ),
         ),
       ]);

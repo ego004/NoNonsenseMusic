@@ -304,6 +304,8 @@ class _SongListScreenState extends State<SongListScreen> {
         // Search narrows the rows; playing one plays what is shown, in that order
         final shown = _filter.text.isEmpty ? tracks : [for (final t in tracks) if (songMatches(t, _filter.text)) t];
         final title = downloads ? 'Downloads' : liked ? 'Liked Songs' : 'Recently Played';
+        // what the queue came from: Liked Songs and Downloads play whole (PlayQueue.isList)
+        final source = downloads ? 'downloads' : liked ? 'liked' : 'recent';
         if (tracks.isEmpty && downloads) {
           return const _Empty('Nothing downloaded yet',
               "Choose Download in a song's menu, or a list's Download button. Downloads play without the server or the internet.",
@@ -328,8 +330,8 @@ class _SongListScreenState extends State<SongListScreen> {
                       style: theme.textTheme.bodySmall?.copyWith(fontSize: 13.5)),
                 ]);
                 final actions = Wrap(spacing: 10, runSpacing: 8, children: [
-                  ActionPill(icon: FluentIcons.play_24_filled, label: 'Play', filled: true, onTap: () => s.player.play(tracks, wholeList: true)),
-                  ActionPill(icon: FluentIcons.arrow_shuffle_24_regular, label: 'Shuffle', onTap: () => s.player.play(tracks, startAt: 0, shuffled: true, wholeList: true)),
+                  ActionPill(icon: FluentIcons.play_24_filled, label: 'Play', filled: true, onTap: () => s.player.play(tracks, source: source, wholeList: true)),
+                  ActionPill(icon: FluentIcons.arrow_shuffle_24_regular, label: 'Shuffle', onTap: () => s.player.play(tracks, source: source, startAt: 0, shuffled: true, wholeList: true)),
                   if (downloads)
                     OutlinedButton.icon(
                         onPressed: () => _confirmRemoveAll(store),
@@ -352,7 +354,7 @@ class _SongListScreenState extends State<SongListScreen> {
             padding: EdgeInsets.fromLTRB(rowGutter(context), 0, rowGutter(context), bottomClearance(context)),
             sliver: shown.isEmpty
                 ? SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.all(32), child: Center(child: Text('No songs match “${_filter.text}”'))))
-                : SliverFixedExtentList.builder(itemExtent: songRowExtent(context), itemCount: shown.length, itemBuilder: (_, i) => SongRow(queue: shown, index: i)),
+                : SliverFixedExtentList.builder(itemExtent: songRowExtent(context), itemCount: shown.length, itemBuilder: (_, i) => SongRow(queue: shown, index: i, source: identical(shown, tracks) ? source : null)),
           ),
         ]);
       },

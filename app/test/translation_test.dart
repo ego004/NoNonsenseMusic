@@ -337,6 +337,33 @@ void main() {
       expect(find.text('♪').evaluate().length + find.text('').evaluate().length, greaterThan(0), reason: 'the gap keeps its row');
     });
 
+    testWidgets('where the lyrics come from stands after the last line, timed or not', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final settings = Settings();
+      await settings.load();
+      final player = Player();
+      addTearDown(player.dispose);
+      for (final synced in [true, false]) {
+        final lines = [for (var i = 0; i < 3; i++) LyricLine(synced ? i * 1000 : null, 'line $i')];
+        await tester.pumpWidget(Scope(
+          player: player,
+          library: Library(),
+          lyrics: LyricsStore(),
+          settings: settings,
+          auth: Auth(store: MemoryTokenStore()),
+          child: MaterialApp(
+              home: Scaffold(
+                  body: SizedBox(width: 340, height: 600,
+                      child: TranslatedLyrics(
+                          lyrics: Lyrics('lrclib', synced, lines), track: track, translations: LyricsTranslations(language: () => 'en'))))),
+        ));
+        await tester.pump();
+        final credit = find.text('Lyrics from LRCLIB');
+        expect(credit, findsOneWidget, reason: 'synced: $synced');
+        expect(tester.getTopLeft(credit).dy, greaterThan(tester.getBottomLeft(find.text('line 2')).dy));
+      }
+    });
+
     testWidgets('each line shows with its translation under it, and a gap is left out', (tester) async {
       Api.client = MockClient((_) async => http.Response('{"lines": ["Hello", "", "Bye"], "same": false}', 200));
       final t = LyricsTranslations(language: () => 'en');

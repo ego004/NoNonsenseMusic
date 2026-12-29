@@ -85,6 +85,8 @@ class AppServer extends http.BaseClient {
   final gone = <String>{}; // copies the source has no more
   final slow = <String, Completer<void>>{}; // copies whose address comes only when the test says
   List<Listing> others = const []; // what /copies finds
+  final onJioSaavn = <String, Listing>{}; // what JioSaavn's own search finds, by the title searched for
+  final searched = <String>[]; // the searches made there
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -103,12 +105,23 @@ class AppServer extends http.BaseClient {
       return http.StreamedResponse(const Stream.empty(), 302,
           headers: {'location': 'http://audio.test${path.substring('/play'.length)}.m4a'}, request: request);
     }
+    if (request.url.host == 'www.jiosaavn.com') {
+      final asked = request.url.queryParameters['q']!;
+      searched.add(asked);
+      final found = [for (final e in onJioSaavn.entries) if (asked.startsWith(e.key)) {'id': e.value.id}];
+      return http.StreamedResponse(Stream.value(utf8.encode(jsonEncode({'results': found}))), 200, request: request);
+    }
     final body = request is http.Request && request.body.isNotEmpty ? jsonDecode(request.body) : null;
     if (path == '/events') events.add((body as Map)['type'] as String);
     final (status, answer) = switch (path) {
       '/ws-ticket' => (200, {'ticket': 't', 'expires_in': 30}),
       '/jam' => (201, room),
-      '/copies' => (200, {'listings': [for (final l in others) l.toJson()]}),
+      '/copies' => (200, {'listings': [
+          for (final l in (body as Map)['jiosaavn'] == null
+              ? others
+              : onJioSaavn.values.where((l) => (body['jiosaavn'] as List).contains(l.id)))
+            l.toJson()
+        ]}),
       _ => (200, <String, dynamic>{}),
     };
     return http.StreamedResponse(Stream.value(utf8.encode(jsonEncode(answer))), status,
@@ -542,7 +555,7 @@ void main() {
     var lookups = 0;
     YouTubeLookup.instance
       ..forget('HLhAG6X785o')
-      ..client = _FakeYouTube(() => 'http://audio.test/ytm.m4a?clen=3000&n=${++lookups}');
+      ..client = FakeYouTube(() => 'http://audio.test/ytm.m4a?clen=3000&n=${++lookups}');
     host.files['/ytm.m4a'] = blob(3000);
     final p = Player(audio: audio, fetches: fetches);
     addTearDown(p.dispose);
@@ -565,8 +578,8 @@ void main() {
 }
 
 /// YouTube's home page and player API, answering the lookup with [link] for the audio.
-class _FakeYouTube extends http.BaseClient {
-  _FakeYouTube(this.link);
+class FakeYouTube extends http.BaseClient {
+  FakeYouTube(this.link);
   final String Function() link;
 
   @override

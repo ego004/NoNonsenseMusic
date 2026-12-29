@@ -103,7 +103,10 @@ class Track {
   /// Settings › Playback › Preferred Source: "jiosaavn", "ytmusic" or "youtube"; null is Automatic (the server's pick).
   static String? preferredSource;
 
-  Track._(this.best, this.listings, this.image) : id = best.key;
+  /// [best] is a copy the user picked themselves: nothing plays in its place.
+  final bool chosen;
+
+  Track._(this.best, this.listings, this.image, {this.chosen = false}) : id = best.key;
 
   /// Builds the track with [best] set to the copy the user's preferences select, when [choosingVersion] is true.
   ///
@@ -117,7 +120,7 @@ class Track {
   ///
   /// [image] is the song's permanent cover. Without one the cover follows [cover], which depends only on the set of
   /// copies, so the cover of a song is the same whichever copy plays.
-  factory Track(Listing serverBest, List<Listing> listings, {String? image, bool choosingVersion = true}) {
+  factory Track(Listing serverBest, List<Listing> listings, {String? image, bool choosingVersion = true, bool chosen = false}) {
     final preferred = preferredSource ?? serverBest.source;
     int byPopularity(Listing a, Listing b) => (b.popularity ?? 0).compareTo(a.popularity ?? 0);
     List<Listing> ordered(Iterable<Listing> from, String first) {
@@ -150,7 +153,7 @@ class Track {
         : serverBest;
     final others = ordered(listings.where((l) => l.key != best.key), best.source);
     final cover = image != null && image.isNotEmpty ? image : Track.cover([best, ...listings]);
-    return Track._(best, [best, ...others], cover);
+    return Track._(best, [best, ...others], cover, chosen: chosen);
   }
 
   /// The cover when the server sent none: its rule (matching.pick_cover). The most trusted source's picture wins,
@@ -192,10 +195,10 @@ class Track {
   bool get isExplicit => best.explicit == true;
 
   /// The same song with [listing] as the copy to play, bypassing the version preference.
-  Track playing(Listing listing) => Track(listing, listings, image: image, choosingVersion: false);
+  Track playing(Listing listing) => Track(listing, listings, image: image, choosingVersion: false, chosen: true);
 
   /// The same song with [more] copies after those it has.
-  Track withCopies(List<Listing> more) => Track._(best, [...listings, ...more], image);
+  Track withCopies(List<Listing> more) => Track._(best, [...listings, ...more], image, chosen: chosen);
 
   /// Whether [other] is the same song, whichever copy plays: the sets of listing keys match.
   bool isSameSong(Track other) {

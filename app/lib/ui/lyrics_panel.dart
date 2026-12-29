@@ -52,15 +52,7 @@ class LyricsPanel extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(6, 4, 6, 8),
             child: Row(children: [
               Text('Lyrics', style: theme.textTheme.titleMedium),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Text(found.synced ? 'from ${found.sourceName}' : 'from ${found.sourceName}, not synced',
-                      maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
-                ),
-              ),
-              const SizedBox(width: 8),
+              const Spacer(),
               // Translate for any lyrics; with it on, the language menu always shows, saying "Already in …" when there
               // is nothing to translate into it, so another language is one pick away (English into Hindi, 20 Oct)
               _TranslateToggle(
@@ -134,8 +126,9 @@ class TranslatedLyrics extends StatelessWidget {
     final shown = [for (final (i, l) in lines.indexed) if (l.text.isNotEmpty && i < done.length) i];
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(6, 4, 6, 12),
-      itemCount: shown.length,
+      itemCount: shown.length + 1,
       itemBuilder: (_, k) {
+        if (k == shown.length) return LyricsFrom(lyrics);
         final i = shown[k];
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 7),
@@ -242,11 +235,28 @@ class _Plain extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListView.builder(
         padding: const EdgeInsets.all(6),
-        itemCount: lyrics.lines.length,
-        itemBuilder: (_, i) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 3),
-          child: NotedLyricLine(text: lyrics.lines[i].text, style: Theme.of(context).textTheme.titleMedium?.merge(lyricsStyle), note: notes[i], url: notesUrl),
-        ),
+        itemCount: lyrics.lines.length + 1,
+        itemBuilder: (_, i) => i == lyrics.lines.length
+            ? LyricsFrom(lyrics)
+            : Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: NotedLyricLine(text: lyrics.lines[i].text, style: Theme.of(context).textTheme.titleMedium?.merge(lyricsStyle), note: notes[i], url: notesUrl),
+              ),
+      );
+}
+
+/// Where the lyrics come from, after the last line, as on the iPhone: over them, between two buttons, it looked misplaced.
+class LyricsFrom extends StatelessWidget {
+  final Lyrics lyrics;
+  const LyricsFrom(this.lyrics, {super.key});
+
+  /// Its height in a list whose rows have set heights (timed lyrics).
+  static double extent(TextScaler scaler) => 28 + scaler.scale(18);
+
+  @override
+  Widget build(BuildContext context) => lyrics.sourceName == null ? const SizedBox.shrink() : Padding(
+        padding: const EdgeInsets.only(top: 16, bottom: 6, left: 6),
+        child: Text('Lyrics from ${lyrics.sourceName}', maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
       );
 }
 
@@ -359,11 +369,12 @@ class _TimedState extends State<_Timed> {
       if (first) WidgetsBinding.instance.addPostFrameCallback((_) => _center(_lit, jump: true));
       return ListView.builder(
         controller: _scroll,
-        itemExtentBuilder: (i, _) => layout.extents[i],
-        itemCount: widget.lyrics.lines.length,
+        itemExtentBuilder: (i, _) => i < layout.extents.length ? layout.extents[i] : LyricsFrom.extent(scaler),
+        itemCount: widget.lyrics.lines.length + 1,
         itemBuilder: (_, i) {
+          if (i == widget.lyrics.lines.length) return LyricsFrom(widget.lyrics);
           final line = widget.lyrics.lines[i];
-          final play = line.startMs == null ? null : () => p.seek(line.startMs! / 1000);
+          final play = line.startMs == null ? null : () => p.playFrom(line.startMs! / 1000);
           return Align(
             alignment: Alignment.centerLeft,
             child: Padding(
@@ -548,7 +559,7 @@ class _NoteCard extends StatelessWidget {
                 child: Text(note.text, style: theme.textTheme.bodyMedium?.copyWith(height: 1.4))),
           ),
           const SizedBox(height: 8),
-          Text(note.verified ? 'Genius · verified by the artist' : 'Genius',
+          Text(note.verified ? 'Genius Verified' : 'Genius',
               style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurface.withValues(alpha: NowPlayingInk.secondary))),
         ]),
       ),
@@ -650,7 +661,7 @@ Future<void> showGeniusAbout(BuildContext context, GeniusAbout about, String? ur
   );
 }
 
-/// Credits Genius as the source of the notes, marked "verified by the artist" when the artist confirmed them.
+/// Credits Genius as the source of the notes: "Genius Verified" when an account Genius has verified wrote or approved one.
 ///
 /// The tooltip carries the song's page address when one exists.
 class _GeniusCredit extends StatelessWidget {
@@ -660,6 +671,6 @@ class _GeniusCredit extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Tooltip(
         message: url ?? '',
-        child: Text(verified ? 'Genius · verified by the artist' : 'Genius', style: Theme.of(context).textTheme.bodySmall),
+        child: Text(verified ? 'Genius Verified' : 'Genius', style: Theme.of(context).textTheme.bodySmall),
       );
 }

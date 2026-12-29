@@ -13,7 +13,7 @@ import 'package:http/http.dart' as http;
 /// player API as YouTube's visionOS app, the client yt-dlp uses (no JavaScript, no PO token). No cookies are kept.
 /// When YouTube changes this client, update [_client] from yt-dlp's `_base.py` ('visionos').
 class YouTubeLookup {
-  static final instance = YouTubeLookup();
+  static YouTubeLookup instance = YouTubeLookup(); // replaceable in tests
 
   static const _userAgent =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';

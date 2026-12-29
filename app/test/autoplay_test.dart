@@ -57,6 +57,27 @@ void main() {
     expect(autoplay.due(q, enabled: true), isNotNull, reason: 'the refused calls did not use up the seed');
   });
 
+  test('two of its songs left at once: the others it had lined up go, and it says so when it asks', () {
+    final autoplay = Autoplay();
+    final q = queueOf(1);
+    for (var i = 0; i < 8; i++) {
+      q.appendAutoplay(song('r$i'));
+    }
+    RadioRequest? next(double seconds) {
+      autoplay.skipped(q.entries[q.index], seconds);
+      q.moveTo(q.index + 1);
+      return autoplay.due(q, enabled: true);
+    }
+
+    expect(next(5), isNull, reason: 's0 was yours, not one of its songs');
+    expect(next(5), isNull, reason: 'one');
+    expect(next(90), isNull, reason: 'heard for a while: the run is over');
+    expect(next(5), isNull);
+    final asked = next(5);
+    expect((asked?.left, q.upcoming.length, q.current?.title), (2, 1, 'r4'));
+    expect(next(5), isNull, reason: 'it starts counting again');
+  });
+
   test('nothing in an empty queue', () {
     expect(Autoplay().due(PlayQueue(), enabled: true), isNull);
   });
